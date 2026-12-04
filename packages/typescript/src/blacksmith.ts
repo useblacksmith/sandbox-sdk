@@ -1,5 +1,6 @@
 import { HttpControlPlaneClient } from "./internal/control-plane.js";
 import type {
+  Images,
   SandboxCreateOptions,
   SandboxListOptions,
   SandboxRecord,
@@ -45,6 +46,16 @@ function generatedProcessIds(handle: SandboxHandle): Sandbox {
  * ```ts
  * const bs = new Blacksmith();
  * const sandbox = await bs.sandboxes.create({ image: "ubuntu24", workload: "ci-repro" });
+ *
+ * const run = await bs.images.run({
+ *   name: "web-ci",
+ *   base: "ubuntu-24.04",
+ *   architecture: "amd64",
+ *   buildScript: "sudo apt-get install -y jq",
+ * });
+ * await run.wait();
+ * const { ref } = await bs.images.publish(run.id);
+ * await bs.sandboxes.create({ image: ref, workload: "ci-repro" });
  * ```
  */
 export class Blacksmith {
@@ -59,6 +70,8 @@ export class Blacksmith {
     delete(id: string): Promise<SandboxRecord>;
   };
   readonly snapshots: Snapshots;
+  /** Machine images, as `blacksmith image` manages them: run a recipe, publish the run, boot from it. */
+  readonly images: Images;
 
   constructor(options: BlacksmithOptions = {}) {
     const apiKey = options.apiKey ?? process.env.BLACKSMITH_API_KEY;
@@ -85,5 +98,6 @@ export class Blacksmith {
       delete: (id) => cp.delete(id),
     };
     this.snapshots = cp.images.snapshots;
+    this.images = cp.machineImages;
   }
 }

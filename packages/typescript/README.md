@@ -138,6 +138,63 @@ A snapshot lives in the source sandbox's region and arch; children are created
 there too. After `expiresAt` the snapshot can no longer be used, and the backend
 deletes it.
 
+A snapshot depends on its source sandbox. Once the source is deleted and no
+sandbox created from the snapshot is left, the snapshot is deleted before
+`expiresAt`, and a `create` from it fails with `invalid_state`. Keep the source
+sandbox paused for as long as you need the snapshot.
+
+## Machine images
+
+A machine image is an Ubuntu base plus a build script, built once and booted by
+any number of sandboxes. `bs.images` works like `blacksmith image`: `run`
+starts a recipe's script in a fresh sandbox (creating the image the first
+time) and returns the run; `publish` makes a run that succeeded the image's
+next version without running the script again, and resolves once sandboxes can
+boot its `ref` (`bmi/<name>:<version>`).
+
+```ts
+const run = await bs.images.run({
+  name: "web-ci",
+  base: "ubuntu-24.04",
+  architecture: "amd64",
+  buildScript: "sudo apt-get install -y jq\n",
+  variables: { NODE_VERSION: "22" },
+  secrets: { NPM_TOKEN: process.env.NPM_TOKEN! },
+});
+await run.wait(); // throws ImageBuildError unless the script exits 0
+const { ref } = await bs.images.publish(run.id);
+
+const sandbox = await bs.sandboxes.create({ image: ref, workload: "ci-repro" });
+```
+
+`run.output()` yields the script's output as `sandbox.streamOutput` yields a
+process's, ending with its `exit` chunk. `publish` waits for the run itself,
+so `wait` and `output` are optional.
+
+A run that does not exit 0, or a version that fails to build, throws
+`ImageBuildError` from `wait` and `publish`. Its `runId` names the run whose
+output is the build log, and `failure` says what happened:
+
+```ts
+try {
+  await run.wait();
+} catch (error) {
+  if (!(error instanceof ImageBuildError)) throw error;
+  switch (error.failure.reason) {
+    case "exit_code": // error.failure.exitCode
+    case "timed_out":
+    case "lost": // the run's sandbox went away
+    case "stopped":
+    case "build_failed": // from publish: error.failure.version, error.failure.error
+  }
+}
+```
+
+`variables` and `secrets` reach only the build script; secret values are
+stored encrypted on the image and masked in its output. `get(nameOrId)`,
+`list()` and `delete(nameOrId)` read and delete images. The API key must have
+been created by a user, and machine images must be enabled for the org.
+
 ## How it works
 
 A sandbox has two HTTP surfaces and `Blacksmith` talks to both for you:

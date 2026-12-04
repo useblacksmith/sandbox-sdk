@@ -28,6 +28,30 @@ export class SandboxError extends Error {
   }
 }
 
+/** Why a machine image run, or the version published from it, did not succeed. */
+export type ImageBuildFailure =
+  /** The build script exited non-zero. */
+  | { reason: "exit_code"; exitCode: number }
+  | { reason: "timed_out" }
+  /** The run's sandbox went away before the script exited. */
+  | { reason: "lost" }
+  | { reason: "stopped" }
+  /** The run succeeded, but turning it into a bootable image failed. */
+  | { reason: "build_failed"; version: number; error: string };
+
+/** A machine image's build failed: its build script, or turning that run into a bootable image. */
+export class ImageBuildError extends SandboxError {
+  /** The run whose output is the build log. */
+  readonly runId: string;
+  readonly failure: ImageBuildFailure;
+
+  constructor(message: string, runId: string, failure: ImageBuildFailure) {
+    super(message);
+    this.runId = runId;
+    this.failure = failure;
+  }
+}
+
 /**
  * The agent answered with an error envelope. `code` is the only field to
  * branch on; `message` is human-readable and not stable.
