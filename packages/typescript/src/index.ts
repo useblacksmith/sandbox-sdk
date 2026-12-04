@@ -2,13 +2,22 @@ export { Blacksmith } from "./blacksmith.js";
 export type { BlacksmithOptions } from "./blacksmith.js";
 export {
   ControlPlaneError,
+  ImageBuildError,
   SandboxApiError,
   SandboxError,
   SandboxTransportError,
   concurrencyLimit,
 } from "./errors.js";
-export type { ConcurrencyLimit, ErrorCode } from "./errors.js";
+export type { ConcurrencyLimit, ErrorCode, ImageBuildFailure } from "./errors.js";
 export type {
+  ImageBuildState,
+  ImageRecipe,
+  ImageRecord,
+  ImageRun,
+  ImageRunResult,
+  ImageVersion,
+  ImageWaitOptions,
+  Images,
   ImageSnapshotCreateOptions,
   ImageSnapshotListOptions,
   ImageSnapshotRecord,

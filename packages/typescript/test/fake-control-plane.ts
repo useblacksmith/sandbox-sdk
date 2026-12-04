@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -28,6 +29,32 @@ export interface StoredSnapshot {
   created_at: string;
 }
 
+export interface MachineRecipe {
+  base: string;
+  architecture: string;
+  build_script: string;
+  variables: { key: string; secret: boolean; value?: string }[];
+}
+
+export interface StoredMachine {
+  id: string;
+  name: string;
+  draft: MachineRecipe;
+  /** The draft the newest ready version was published from. */
+  published?: MachineRecipe;
+  versions: { version: number; build_status: string; build_error: string | null }[];
+}
+
+export interface StoredMachineRun {
+  id: string;
+  machine_id: string;
+  /** The machine's name. */
+  image: string;
+  recipe: MachineRecipe;
+  status: string;
+  exit_code: number;
+}
+
 export interface RecordedRequest {
   method: string;
   path: string;
@@ -47,6 +74,13 @@ export class FakeControlPlane {
   readonly apiKey = "org-api-key";
   readonly records = new Map<string, StoredSandbox>();
   readonly snapshots = new Map<string, StoredSnapshot>();
+  readonly machines = new Map<string, StoredMachine>();
+  readonly machineRuns = new Map<string, StoredMachineRun>();
+  /** What a machine run prints, with the backend's trace marker before each `+`. */
+  machineRunOutput = "\x1f+ sudo apt-get install -y jq\nSetting up jq ✓\n";
+  machineRunExitCode = 0;
+  /** Set, a published version's build fails with this error. */
+  machineVersionError: string | null = null;
   readonly requests: RecordedRequest[] = [];
   readonly mintedTokens: string[] = [];
   onMint: (token: string) => void = () => undefined;
@@ -141,6 +175,9 @@ export class FakeControlPlane {
 
     if (req.headers.authorization !== `Bearer ${this.apiKey}`) {
       return sendError(res, 401, "unauthorized", "Unauthenticated.");
+    }
+    if (url.pathname.startsWith("/api/v1/machines")) {
+      return this.handleMachines(url, method, body, res);
     }
     if (url.pathname.startsWith("/api/v1/images/snapshots")) {
       return this.handleSnapshots(url, method, body, res);
@@ -255,6 +292,101 @@ export class FakeControlPlane {
     return sendError(res, 404, "not_found", "no such route");
   }
 
+  private handleMachines(url: URL, method: string, body: unknown, res: ServerResponse): void {
+    const rest = url.pathname.slice("/api/v1/machines".length);
+    const input = (body ?? {}) as Record<string, unknown>;
+    if (rest === "" || rest === "/") {
+      if (method === "GET") {
+        const machines = [...this.machines.values()].map(presentMachine);
+        return sendJson(res, 200, { machines });
+      }
+      if (method === "POST") {
+        const name = String(input.name);
+        if ([...this.machines.values()].some((m) => m.name === name)) {
+          return sendError(res, 422, "invalid_argument", "The name has already been taken.", {
+            name: ["The name has already been taken."],
+          });
+        }
+        const machine: StoredMachine = {
+          id: randomUUID(),
+          name,
+          draft: withoutSecretValues(recipeOf(input)),
+          versions: [],
+        };
+        this.machines.set(machine.id, machine);
+        return sendJson(res, 201, { machine: presentMachine(machine) });
+      }
+    }
+    const runMatch = /^\/runs\/([^/]+)(\/output)?$/.exec(rest);
+    if (runMatch && method === "GET") {
+      const run = this.machineRuns.get(decodeURIComponent(runMatch[1]!));
+      if (!run) return sendError(res, 404, "not_found", "Machine run not found");
+      if (!runMatch[2]) {
+        return sendJson(res, 200, {
+          run: { id: run.id, machine_id: run.machine_id, image: run.image, status: run.status },
+        });
+      }
+      const data = Buffer.from(this.machineRunOutput);
+      const from = Number(url.searchParams.get("stdout_from"));
+      const events: unknown[] = [];
+      if (from < data.length) {
+        events.push({ type: "stdout", offset: from, data: data.subarray(from).toString("base64") });
+      }
+      events.push({ type: "exit", state: "exited", exit_code: run.exit_code, timed_out: false });
+      return sendJson(res, 200, { events });
+    }
+    const match = /^\/([^/]+)(?:\/(runs|versions)(?:\/(\d+))?)?$/.exec(rest);
+    const machine = match ? this.machines.get(decodeURIComponent(match[1]!)) : undefined;
+    if (!match || !machine) return sendError(res, 404, "not_found", "Machine not found");
+    const [, , action, versionNumber] = match;
+    if (!action && method === "GET")
+      return sendJson(res, 200, { machine: presentMachine(machine) });
+    if (!action && method === "DELETE") {
+      this.machines.delete(machine.id);
+      return sendJson(res, 200, { deleted: true });
+    }
+    if (action === "runs" && method === "POST") {
+      const run: StoredMachineRun = {
+        id: `sbx-run-${this.nextId++}`,
+        machine_id: machine.id,
+        image: machine.name,
+        recipe: recipeOf(input),
+        status: this.machineRunExitCode === 0 ? "succeeded" : "failed",
+        exit_code: this.machineRunExitCode,
+      };
+      this.machineRuns.set(run.id, run);
+      const started = {
+        id: run.id,
+        machine_id: machine.id,
+        image: machine.name,
+        status: "running",
+      };
+      return sendJson(res, 201, { run: started });
+    }
+    if (action === "versions" && method === "POST") {
+      const run = this.machineRuns.get(String(input.run_id));
+      if (!run || run.machine_id !== machine.id || run.status !== "succeeded") {
+        return sendError(res, 422, "invalid_argument", "The run cannot be published");
+      }
+      const recipe = withoutSecretValues(run.recipe);
+      machine.draft = recipe;
+      machine.published = recipe;
+      const version = {
+        version: machine.versions.length + 1,
+        build_status: this.machineVersionError === null ? "ready" : "failed",
+        build_error: this.machineVersionError,
+      };
+      machine.versions.push(version);
+      return sendJson(res, 201, { version });
+    }
+    if (action === "versions" && versionNumber && method === "GET") {
+      const version = machine.versions.find((v) => v.version === Number(versionNumber));
+      if (!version) return sendError(res, 404, "not_found", "No such version");
+      return sendJson(res, 200, { version });
+    }
+    return sendError(res, 404, "not_found", "no such route");
+  }
+
   private create(req: IncomingMessage, body: unknown, res: ServerResponse): void {
     const input = (body ?? {}) as Record<string, unknown>;
     const image = input.image;
@@ -312,6 +444,46 @@ export class FakeControlPlane {
 function present(record: StoredSandbox): Record<string, unknown> {
   const { idempotency_key: _omit, ...rest } = record;
   return { ...rest, region: "us-east-1", arch: "amd64", vcpu: 2 };
+}
+
+function recipeOf(input: Record<string, unknown>): MachineRecipe {
+  return {
+    base: String(input.base),
+    architecture: String(input.architecture),
+    build_script: typeof input.build_script === "string" ? input.build_script : "",
+    variables: Array.isArray(input.variables)
+      ? (input.variables as MachineRecipe["variables"])
+      : [],
+  };
+}
+
+/** The backend stores secret values sealed and never returns them. */
+function withoutSecretValues(recipe: MachineRecipe): MachineRecipe {
+  return {
+    ...recipe,
+    variables: recipe.variables.map((v) => (v.secret ? { key: v.key, secret: true } : v)),
+  };
+}
+
+function presentMachine(machine: StoredMachine): Record<string, unknown> {
+  const latest = machine.versions.at(-1);
+  const ready = machine.versions.filter((v) => v.build_status === "ready").at(-1);
+  return {
+    id: machine.id,
+    published_version: ready?.version ?? null,
+    has_unpublished_edits: JSON.stringify(machine.draft) !== JSON.stringify(machine.published),
+    build_status: latest?.build_status ?? null,
+    build_error: latest?.build_error ?? null,
+    runs_on: `blacksmith-<N>vcpu-bmi-${machine.name}`,
+    draft: {
+      name: machine.name,
+      repository: "",
+      base: machine.draft.base,
+      architecture: machine.draft.architecture,
+      buildScript: machine.draft.build_script,
+      variables: machine.draft.variables,
+    },
+  };
 }
 
 function header(req: IncomingMessage, name: string): string | null {
