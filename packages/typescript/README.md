@@ -65,14 +65,29 @@ a `TypeError` for a value that breaks these rules before any request is sent. Th
 them as `workload` and `tenant`. Anything that differs per sandbox (a session
 id, a branch) belongs in `labels`.
 
+```ts
+const sandbox = await bs.sandboxes.create({
+  image: "ubuntu24",
+  workload: "agent-session",
+  labels: ["session-42"],
+});
+(await bs.sandboxes.get(sandbox.id)).labels; // ["session-42"]
+await bs.sandboxes.list({ label: "session-42" });
+```
+
+Records from `get`, `list` and `delete` return them as `labels`, an empty array
+when the sandbox has none.
+
 ## Lifetime
 
 Three create options bound how long a sandbox lives. All are off by default, so
 a sandbox created without them runs until you delete it.
 
-- `idleTimeoutSeconds` (60 to 604800): pause the sandbox after this long with
+- `idleTimeoutSeconds` (60 to 90000): pause the sandbox after this long with
   no request to it and no process output. Pausing keeps the boot disk and does
-  not delete the sandbox; `resume()` brings it back.
+  not delete the sandbox; `resume()` brings it back. The upper bound is the 25
+  hours of continuous running after which a sandbox is paused whether or not it
+  is idle; `create` rejects a longer timeout with an `invalid_argument` error.
 - `ttlSeconds` (60 to 2592000): delete the sandbox this long after creation,
   whatever its state. Activity and resume do not extend it.
 - `idleDeleteTimeoutSeconds` (3600 to 2592000): delete the sandbox once it is
@@ -138,6 +153,63 @@ A snapshot lives in the source sandbox's region and arch; children are created
 there too. After `expiresAt` the snapshot can no longer be used, and the backend
 deletes it.
 
+A snapshot depends on its source sandbox. Once the source is deleted and no
+sandbox created from the snapshot is left, the snapshot is deleted before
+`expiresAt`, and a `create` from it fails with `invalid_state`. Keep the source
+sandbox paused for as long as you need the snapshot.
+
+## Machine images
+
+A machine image is an Ubuntu base plus a build script, built once and booted by
+any number of sandboxes. `bs.images` works like `blacksmith image`: `run`
+starts a recipe's script in a fresh sandbox (creating the image the first
+time) and returns the run; `publish` makes a run that succeeded the image's
+next version without running the script again, and resolves once sandboxes can
+boot its `ref` (`bmi/<name>:<version>`).
+
+```ts
+const run = await bs.images.run({
+  name: "web-ci",
+  base: "ubuntu-24.04",
+  architecture: "amd64",
+  buildScript: "sudo apt-get install -y jq\n",
+  variables: { NODE_VERSION: "22" },
+  secrets: { NPM_TOKEN: process.env.NPM_TOKEN! },
+});
+await run.wait(); // throws ImageBuildError unless the script exits 0
+const { ref } = await bs.images.publish(run.id);
+
+const sandbox = await bs.sandboxes.create({ image: ref, workload: "ci-repro" });
+```
+
+`run.output()` yields the script's output as `sandbox.streamOutput` yields a
+process's, ending with its `exit` chunk. `publish` waits for the run itself,
+so `wait` and `output` are optional.
+
+A run that does not exit 0, or a version that fails to build, throws
+`ImageBuildError` from `wait` and `publish`. Its `runId` names the run whose
+output is the build log, and `failure` says what happened:
+
+```ts
+try {
+  await run.wait();
+} catch (error) {
+  if (!(error instanceof ImageBuildError)) throw error;
+  switch (error.failure.reason) {
+    case "exit_code": // error.failure.exitCode
+    case "timed_out":
+    case "lost": // the run's sandbox went away
+    case "stopped":
+    case "build_failed": // from publish: error.failure.version, error.failure.error
+  }
+}
+```
+
+`variables` and `secrets` reach only the build script; secret values are
+stored encrypted on the image and masked in its output. `get(nameOrId)`,
+`list()` and `delete(nameOrId)` read and delete images. The API key must have
+been created by a user, and machine images must be enabled for the org.
+
 ## How it works
 
 A sandbox has two HTTP surfaces and `Blacksmith` talks to both for you:
@@ -179,7 +251,41 @@ is retried for you.
 | `SandboxApiError`        | The agent answered with an error envelope. Branch on `code` (`unauthorized`, `token_expired`, `forbidden`, `not_found`, `conflict`, `invalid_argument`, `timeout`, `unavailable`, `insufficient_storage`, `internal`); `status`, `details` and `requestId` are informational. |
 | `SandboxTransportError`  | No usable HTTP response: DNS not yet propagated after create/resume, TLS EOF, `ECONNRESET`, request timeout. Carries `method`, `url`, `attempts` and the `cause`.                                                                                                             |
 | `SandboxNotRunningError` | A `Sandbox` call hit a transport error and the control plane says the sandbox is not `running` (`state` tells you what it is, e.g. `paused`).                                                                                                                                 |
-| `ControlPlaneError`      | The control plane answered with an error. `status` and `code` are provisional. A 429 `concurrency_limit` means one of the organization's sandbox caps is used up — concurrent vCPUs in a region (`scope: "sandbox"`), live sandboxes + snapshots across regions (`scope: "live"`), or the assigner's CI+sandbox budget (`scope: "org"`); `concurrencyLimit(err)` parses its `details` (`limit`, `inUse`, `requested`, `region`, `scope`) and `retryAfterMs` says when to try again — the SDK does not retry it for you.                                                                                                                                                                                                |
+| `ControlPlaneError`      | The control plane answered with an error. `status` and `code` are provisional. A 429 `concurrency_limit` means one of the organization's sandbox limits is used up; see [Limits](#limits). `retryAfterMs` says when to try again — the SDK does not retry it for you. |
+
+### Limits
+
+A create or resume refused with a 429 `concurrency_limit` left nothing behind.
+`concurrencyLimit(err)` parses its `details` into `scope`, `limit`, `inUse`,
+`requested` and `region`, and returns `undefined` for any other error:
+
+| `scope`         | Counts                                                                     | Per region | Paused sandboxes count | `limit` / `inUse` | `requested`              |
+| --------------- | -------------------------------------------------------------------------- | ---------- | ---------------------- | ----------------- | ------------------------ |
+| `sandbox_vcpus` | vCPUs of the organization's sandboxes that hold a VM                       | yes        | no                     | numbers           | the sandbox's vCPUs      |
+| `sandboxes`     | the organization's sandboxes that are not deleted or failed; not snapshots | no         | yes                    | numbers           | 1                        |
+| `org_vcpus`     | the organization's vCPU budget, shared with its CI runners                 | yes        | no                     | `null`            | the sandbox's vCPUs      |
+
+`region` is always the region the refused sandbox would have run in. For
+`sandbox_vcpus`, pause or delete a sandbox in that region; for `sandboxes`,
+delete one (pausing does not free it); for `org_vcpus`, wait for CI jobs or
+sandboxes to finish.
+
+Snapshots are limited separately: an organization holds at most 25 snapshots
+that are being created or ready, and `snapshots.create` past that is a 429
+`quota_exceeded`, which has no `details`. Delete a snapshot or let one expire.
+
+```ts
+try {
+  await bs.sandboxes.create({ image: "ubuntu24", workload: "ci-repro" });
+} catch (err) {
+  const limit = concurrencyLimit(err);
+  if (limit?.scope === "sandboxes") {
+    console.log(`${limit.inUse} of ${limit.limit} sandboxes exist; delete one`);
+  }
+}
+```
+
+### Retries
 
 The SDK retries agent transport errors with bounded backoff for idempotent
 calls only: every `GET`, `PUT /processes/{id}`, `PUT /ports/{port}`, every
@@ -247,7 +353,8 @@ for await (const chunk of sandbox.streamOutput("build", { follow: true, idleTime
 ## Control plane is provisional
 
 The `/api/v1/sandboxes` backend API is not finalized. `SandboxRecord`
-deliberately models only `id`, `state`, `hostname`, `hostnames`, `createdAt`;
+deliberately models only `id`, `state`, `hostname`, `hostnames`, `createdAt`,
+`lastError`, `workload`, `tenant`, `image` and `labels`;
 the full backend response is available as `raw`.
 
 ## Internal entry

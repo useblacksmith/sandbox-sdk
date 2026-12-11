@@ -1,3 +1,5 @@
+import type { OutputChunk } from "./types.js";
+
 export type SandboxState =
   | "queued"
   | "starting"
@@ -31,8 +33,10 @@ export interface SandboxRecord {
   /** Absent on sandboxes created before the field existed. */
   workload?: string;
   tenant?: string;
-  /** What the sandbox booted from: a catalog image reference, a `machine/<name>[:<version>]` or a `snap-…` id. */
+  /** What the sandbox booted from: a catalog image reference, a `bmi/<name>[:<version>]` or a `snap-…` id. */
   image?: string;
+  /** The labels the sandbox was created with; empty when it has none. */
+  labels: string[];
   /** The backend response as received. */
   raw: Record<string, unknown>;
 }
@@ -40,8 +44,8 @@ export interface SandboxRecord {
 export type SandboxCreateOptions = SandboxCreateSettings & {
   /**
    * A catalog image reference (`ubuntu24`, `ubuntu24:canary`), a Blacksmith
-   * Machine's image (`machine/web-ci` for its latest ready version,
-   * `machine/web-ci:3` for version 3, `machine/web-ci:stable` for the image
+   * Machine's image (`bmi/web-ci` for its latest ready version,
+   * `bmi/web-ci:3` for version 3, `bmi/web-ci:stable` for the image
    * tagged `stable`) or a sandbox image snapshot id (`snap-…`).
    */
   image: string;
@@ -92,7 +96,8 @@ export interface SandboxCreateSettings {
   labels?: string[];
   /**
    * Pause the sandbox after this long with no request to it and no process output. `resume()`
-   * brings it back. Default: it never pauses on its own.
+   * brings it back. 60 to 90000 (25 hours, after which a running sandbox is paused whether or
+   * not it is idle). Default: no idle pause.
    */
   idleTimeoutSeconds?: number;
   /**
@@ -158,4 +163,100 @@ export interface Snapshots {
   get(id: string): Promise<ImageSnapshotRecord>;
   list(options?: ImageSnapshotListOptions): Promise<ImageSnapshotRecord[]>;
   delete(id: string): Promise<ImageSnapshotRecord>;
+}
+
+export type ImageBuildState = "queued" | "building" | "copying" | "ready" | "failed";
+
+/** A machine image, as `blacksmith image list` shows it: a recipe and the versions published from it. */
+export interface ImageRecord {
+  id: string;
+  name: string;
+  base: string;
+  architecture: string;
+  buildScript: string;
+  /** The newest version whose image is ready; absent before the first. */
+  version?: number;
+  /** `bmi/<name>:<version>`, to pass as `image` to `sandboxes.create`; absent before the first version is ready. */
+  ref?: string;
+  /** The newest version's build, which may be newer than `version`; absent before the first publish. */
+  state?: ImageBuildState;
+  /** Why the newest version's build failed. */
+  error?: string;
+  /** The backend response as received. */
+  raw: Record<string, unknown>;
+}
+
+/** What `run` builds: the fields of a `.blacksmith/images/<name>.yml` file. */
+export interface ImageRecipe {
+  /**
+   * Lowercase letters and digits in words joined by single hyphens, at most 32 characters,
+   * e.g. `web-ci`. A new name creates the image.
+   */
+  name: string;
+  /** CI jobs cannot run on a `-slim` base, which has no GitHub Actions runner; it serves sandboxes and [code]smith sessions. */
+  base: "ubuntu-24.04" | "ubuntu-26.04" | "ubuntu-24.04-slim" | "ubuntu-26.04-slim";
+  architecture: "amd64" | "arm64";
+  /** Runs on the base under `bash -e -o pipefail`. */
+  buildScript: string;
+  /** Environment for the build script only; the image does not keep it. */
+  variables?: Record<string, string>;
+  /**
+   * Like `variables`, but stored encrypted and masked in the output. An empty value uses the
+   * one saved on the image.
+   */
+  secrets?: Record<string, string>;
+}
+
+/** A run of a recipe's build script, in its own sandbox. */
+export interface ImageRun {
+  readonly id: string;
+  readonly imageId: string;
+  /** The image's name. */
+  readonly image: string;
+  /**
+   * Resolves once the script exits 0. Any other end (a non-zero exit, a timeout, a stop, a lost
+   * sandbox) throws `ImageBuildError`, whose `failure` says which.
+   */
+  wait(options?: ImageWaitOptions): Promise<ImageRunResult>;
+  /** The run's output from its start, as `sandbox.streamOutput` yields a process's, ending with its `exit` chunk. */
+  output(options?: ImageWaitOptions): AsyncIterable<OutputChunk>;
+}
+
+export interface ImageRunResult {
+  id: string;
+  imageId: string;
+  image: string;
+  status: "succeeded";
+}
+
+/** A published version that sandboxes can boot. */
+export interface ImageVersion {
+  version: number;
+  /** `bmi/<name>:<version>`, to pass as `image` to `sandboxes.create`. */
+  ref: string;
+}
+
+export interface ImageWaitOptions {
+  /** Stops waiting; the run or build carries on. */
+  signal?: AbortSignal;
+}
+
+/** `blacksmith image` in code: `run` a recipe, then `publish` the run that succeeded. */
+export interface Images {
+  /**
+   * Starts the recipe's build script in a fresh sandbox, creating the image the first time. The
+   * image's versions stay as they are.
+   */
+  run(recipe: ImageRecipe, options?: ImageWaitOptions): Promise<ImageRun>;
+  /**
+   * Waits for the run, publishes it as its image's next version without running the script
+   * again, and resolves once sandboxes can boot it. A run that did not succeed, or a version
+   * that fails to build, throws `ImageBuildError`.
+   */
+  publish(runId: string, options?: ImageWaitOptions): Promise<ImageVersion>;
+  /** By id or name; a missing image is a `ControlPlaneError` with status 404. */
+  get(idOrName: string): Promise<ImageRecord>;
+  list(): Promise<ImageRecord[]>;
+  /** Deletes the image and its versions, stopping a build in progress. */
+  delete(idOrName: string): Promise<void>;
 }
