@@ -10,12 +10,14 @@ import type {
   ImageSnapshotCreateOptions,
   ImageSnapshotListOptions,
   ImageSnapshotRecord,
+  Images,
   SandboxCreateOptions,
   SandboxFailure,
   SandboxListOptions,
   SandboxRecord,
   Snapshots,
 } from "../resources.js";
+import { HttpMachineImages, type RequestFn } from "./machine-images.js";
 import type { AgentToken } from "./token.js";
 
 const SandboxFailureResponse = z
@@ -46,6 +48,7 @@ const SandboxResponse = z.object({
   tenant: z.string().optional().catch(undefined),
   image: z.string().optional().catch(undefined),
   base_image: z.string().optional().catch(undefined),
+  labels: z.array(z.string()).catch(() => []),
   last_error: z.string().optional().catch(undefined),
 });
 
@@ -92,6 +95,7 @@ export function terminalFailureRecord(error: unknown): SandboxRecord | undefined
     id: parsed.data.sandbox_id,
     state: "failed",
     createdAt: new Date(NaN),
+    labels: [],
     lastError:
       parsed.data.last_error === null ? error.message : parseSandboxFailure(parsed.data.last_error),
     raw: { id: parsed.data.sandbox_id, status: "failed", last_error: parsed.data.last_error },
@@ -113,6 +117,8 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 export class HttpControlPlaneClient implements SandboxControlPlane {
   readonly baseUrl: string;
   readonly images: { readonly snapshots: Snapshots };
+  /** `/api/v1/machines`: images built from a script, which sandboxes boot as `bmi/<name>`. */
+  readonly machineImages: Images;
   private readonly apiKey: string;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly timeoutMs: number;
@@ -124,6 +130,9 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.images = { snapshots: new HttpImageSnapshots((m, p, j) => this.request(m, p, j)) };
+    this.machineImages = new HttpMachineImages((m, p, j, timeoutMs, signal) =>
+      this.request(m, p, j, {}, timeoutMs, signal),
+    );
   }
 
   async create(options: SandboxCreateOptions): Promise<CreatedSandboxRecord> {
@@ -185,8 +194,10 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     path: string,
     json?: Record<string, unknown>,
     extraHeaders: Record<string, string> = {},
+    timeoutMs = this.timeoutMs,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
-    return (await this.send(method, path, json, extraHeaders)).body;
+    return (await this.send(method, path, json, extraHeaders, timeoutMs, signal)).body;
   }
 
   private async send(
@@ -194,7 +205,10 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     path: string,
     json?: Record<string, unknown>,
     extraHeaders: Record<string, string> = {},
+    timeoutMs = this.timeoutMs,
+    signal?: AbortSignal,
   ): Promise<{ body: Record<string, unknown>; response: Response }> {
+    signal?.throwIfAborted();
     const url = this.baseUrl + path;
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.apiKey}`,
@@ -209,9 +223,12 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
         method,
         headers,
         body: json === undefined ? undefined : JSON.stringify(json),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+          : AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
+      signal?.throwIfAborted();
       throw new SandboxTransportError(method, url, 1, error);
     }
 
@@ -226,12 +243,6 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     return { body, response };
   }
 }
-
-type RequestFn = (
-  method: "GET" | "POST" | "DELETE",
-  path: string,
-  json?: Record<string, unknown>,
-) => Promise<Record<string, unknown>>;
 
 class HttpImageSnapshots implements Snapshots {
   constructor(private readonly request: RequestFn) {}
@@ -348,6 +359,7 @@ function toRecord(raw: Record<string, unknown>): SandboxRecord {
     id: data.id,
     state: data.status,
     createdAt: parseDate(data.created_at) ?? new Date(NaN),
+    labels: data.labels,
     raw,
   };
   if (data.hostname !== undefined) record.hostname = data.hostname;

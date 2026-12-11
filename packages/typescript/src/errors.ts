@@ -1,3 +1,5 @@
+import * as z from "zod";
+
 /** The agent's error codes, as it sends them. */
 export type ErrorCode =
   | "unauthorized"
@@ -25,6 +27,30 @@ export class SandboxError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = new.target.name;
+  }
+}
+
+/** Why a machine image run, or the version published from it, did not succeed. */
+export type ImageBuildFailure =
+  /** The build script exited non-zero. */
+  | { reason: "exit_code"; exitCode: number }
+  | { reason: "timed_out" }
+  /** The run's sandbox went away before the script exited. */
+  | { reason: "lost" }
+  | { reason: "stopped" }
+  /** The run succeeded, but turning it into a bootable image failed. */
+  | { reason: "build_failed"; version: number; error: string };
+
+/** A machine image's build failed: its build script, or turning that run into a bootable image. */
+export class ImageBuildError extends SandboxError {
+  /** The run whose output is the build log. */
+  readonly runId: string;
+  readonly failure: ImageBuildFailure;
+
+  constructor(message: string, runId: string, failure: ImageBuildFailure) {
+    super(message);
+    this.runId = runId;
+    this.failure = failure;
   }
 }
 
@@ -164,49 +190,70 @@ export class ControlPlaneError extends SandboxError {
 }
 
 /**
- * `details` of a 429 `concurrency_limit`: one of the installation's sandbox caps is used up.
- * `scope: "sandbox"` is the control plane's concurrent-vCPU cap in `region` (paused sandboxes
- * do not count); `scope: "live"` is its cap on live sandboxes (paused included) plus snapshots
- * across all regions, so `requested` is 1 and `region` is where the refused object would have
- * lived; both carry `limit`/`inUse`. `scope: "org"` is the assigner's org budget (shared with
- * CI), which the control plane cannot count, so both are null. Pause or delete a sandbox,
- * delete a snapshot, or wait `retryAfterMs`; a retry loop will not help.
+ * `details` of a 429 `concurrency_limit`: one of the organization's sandbox limits is used up.
+ *
+ * - `scope: "sandbox_vcpus"`: vCPUs of the organization's sandboxes holding a VM in `region`.
+ *   Paused sandboxes do not count. `requested` is the refused sandbox's vCPUs.
+ * - `scope: "sandboxes"`: the organization's sandboxes across all regions, paused ones included,
+ *   deleted and failed ones not. Snapshots do not count. `requested` is 1 and `region` is where
+ *   the refused sandbox would have run.
+ * - `scope: "org_vcpus"`: the organization's vCPU budget in `region`, shared with its CI runners.
+ *   The control plane cannot see CI usage, so `limit` and `inUse` are null.
+ *
+ * Pause or delete a sandbox (delete one for `sandboxes`: pausing does not free it), or wait
+ * `retryAfterMs`; a retry loop will not help.
  */
 export type ConcurrencyLimit =
   | {
-      readonly scope: "sandbox" | "live";
+      readonly scope: "sandbox_vcpus" | "sandboxes";
       readonly limit: number;
       readonly inUse: number;
       readonly requested: number;
       readonly region: string;
     }
   | {
-      readonly scope: "org";
+      readonly scope: "org_vcpus";
       readonly limit: null;
       readonly inUse: null;
       readonly requested: number;
       readonly region: string;
     };
 
+const concurrencyLimitDetails = z.union([
+  z.object({
+    scope: z.enum(["sandbox_vcpus", "sandboxes"]),
+    limit: z.number(),
+    in_use: z.number(),
+    requested: z.number(),
+    region: z.string(),
+  }),
+  z.object({
+    scope: z.literal("org_vcpus"),
+    limit: z.null(),
+    in_use: z.null(),
+    requested: z.number(),
+    region: z.string(),
+  }),
+]);
+
 /** `undefined` for any other error, and for a `concurrency_limit` whose details drifted from the contract above. */
 export function concurrencyLimit(error: unknown): ConcurrencyLimit | undefined {
   if (!(error instanceof ControlPlaneError) || error.code !== "concurrency_limit") {
     return undefined;
   }
-  const d = error.details;
-  if (d === undefined || typeof d.requested !== "number" || typeof d.region !== "string") {
+  const parsed = concurrencyLimitDetails.safeParse(error.details);
+  if (!parsed.success) {
     return undefined;
   }
-  const { requested, region } = d;
-  if (
-    (d.scope === "sandbox" || d.scope === "live") &&
-    typeof d.limit === "number" &&
-    typeof d.in_use === "number"
-  ) {
-    return { scope: d.scope, limit: d.limit, inUse: d.in_use, requested, region };
+  const d = parsed.data;
+  if (d.scope === "org_vcpus") {
+    return { scope: d.scope, limit: null, inUse: null, requested: d.requested, region: d.region };
   }
-  if (d.scope === "org" && d.limit === null && d.in_use === null) {
-    return { scope: "org", limit: null, inUse: null, requested, region };
-  }
-  return undefined;
+  return {
+    scope: d.scope,
+    limit: d.limit,
+    inUse: d.in_use,
+    requested: d.requested,
+    region: d.region,
+  };
 }

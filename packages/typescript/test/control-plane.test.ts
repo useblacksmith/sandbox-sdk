@@ -56,6 +56,7 @@ describe("HttpControlPlaneClient", () => {
     expect(record.state).toBe("running");
     expect(record.workload).toBe("pr-diff");
     expect(record.tenant).toBe("Acme");
+    expect(record.labels).toEqual(["ci"]);
     expect(record.hostname).toBe(`${record.id}.sandboxes.test`);
     expect(record.hostnames).toEqual([
       `${record.id}.sandboxes.test`,
@@ -173,6 +174,8 @@ describe("HttpControlPlaneClient", () => {
     cp.seed().labels = ["other"];
     const c = client();
 
+    expect((await c.get(running.id)).labels).toEqual(["ci"]);
+    expect((await c.list()).map((r) => r.labels)).toEqual([["ci"], ["ci"], ["other"]]);
     expect((await c.list({ state: "paused" })).map((r) => r.id)).toEqual([paused.id]);
     expect((await c.list({ label: "ci" })).map((r) => r.id).sort()).toEqual(
       [running.id, paused.id].sort(),
@@ -257,7 +260,13 @@ describe("HttpControlPlaneClient", () => {
             code: "concurrency_limit",
             message:
               "Concurrent sandbox vCPU limit reached in us-west: 4 in use, 2 requested, limit 4.",
-            details: { limit: 4, in_use: 4, requested: 2, region: "us-west", scope: "sandbox" },
+            details: {
+              limit: 4,
+              in_use: 4,
+              requested: 2,
+              region: "us-west",
+              scope: "sandbox_vcpus",
+            },
           },
         },
         { status: 429, headers: { "Retry-After": "15" } },
@@ -278,7 +287,7 @@ describe("HttpControlPlaneClient", () => {
       inUse: 4,
       requested: 2,
       region: "us-west",
-      scope: "sandbox",
+      scope: "sandbox_vcpus",
     });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -289,32 +298,32 @@ describe("HttpControlPlaneClient", () => {
       in_use: null,
       requested: 2,
       region: "us-west",
-      scope: "org",
+      scope: "org_vcpus",
     });
     expect(concurrencyLimit(err)).toEqual({
       limit: null,
       inUse: null,
       requested: 2,
       region: "us-west",
-      scope: "org",
+      scope: "org_vcpus",
     });
     expect(concurrencyLimit(new ControlPlaneError(503, "unavailable", "x"))).toBeUndefined();
   });
 
-  it("reads a live-count concurrency_limit (sandboxes + snapshots, every region)", () => {
+  it("reads a sandbox-count concurrency_limit (every region)", () => {
     const err = new ControlPlaneError(429, "concurrency_limit", "limit", {
       limit: 512,
       in_use: 512,
       requested: 1,
       region: "us-west",
-      scope: "live",
+      scope: "sandboxes",
     });
     expect(concurrencyLimit(err)).toEqual({
       limit: 512,
       inUse: 512,
       requested: 1,
       region: "us-west",
-      scope: "live",
+      scope: "sandboxes",
     });
   });
 
@@ -324,9 +333,15 @@ describe("HttpControlPlaneClient", () => {
       in_use: 4,
       requested: 2,
       region: "us-west",
-      scope: "sandbox",
+      scope: "sandbox_vcpus",
     };
-    const orgScoped = { limit: null, in_use: null, requested: 2, region: "us-west", scope: "org" };
+    const orgScoped = {
+      limit: null,
+      in_use: null,
+      requested: 2,
+      region: "us-west",
+      scope: "org_vcpus",
+    };
     const drifted = [
       undefined,
       { ...sandboxScoped, in_use: undefined },
@@ -334,7 +349,10 @@ describe("HttpControlPlaneClient", () => {
       { ...orgScoped, limit: 4 },
       { ...orgScoped, in_use: 4 },
       { ...sandboxScoped, scope: "installation" },
-      { ...sandboxScoped, scope: "live", limit: null },
+      { ...sandboxScoped, scope: "sandbox" },
+      { ...sandboxScoped, scope: "live" },
+      { ...orgScoped, scope: "org" },
+      { ...sandboxScoped, scope: "sandboxes", limit: null },
       { ...sandboxScoped, requested: "2" },
     ];
     for (const details of drifted) {
