@@ -60,12 +60,13 @@ export interface RecordedRequest {
   path: string;
   query: string;
   authorization: string | null;
+  userAgent: string | null;
   idempotencyKey: string | null;
   body: unknown;
 }
 
 /**
- * In-process stand-in for the provisional `/api/v1/sandboxes` control plane.
+ * In-process stand-in for the `/api/v1/sandboxes` control plane.
  * State lives in `records` so tests can flip a sandbox to `paused`/`failed`
  * between calls. Every minted token is `tok-<n>` and reported through `onMint`
  * so a FakeAgent can accept it.
@@ -169,6 +170,7 @@ export class FakeControlPlane {
       path: url.pathname,
       query: url.search,
       authorization: req.headers.authorization ?? null,
+      userAgent: header(req, "user-agent"),
       idempotencyKey: header(req, "idempotency-key"),
       body,
     });
@@ -198,9 +200,9 @@ export class FakeControlPlane {
         }
         const items = [...this.records.values()]
           .filter((r) => status === null || r.status === status)
-          .filter((r) => label === null || r.labels.includes(label))
-          .slice(0, limit);
-        return sendJson(res, 200, { sandboxes: items.map(present) });
+          .filter((r) => label === null || r.labels.includes(label));
+        const page = pageOf(items, url.searchParams.get("cursor"), limit);
+        return sendJson(res, 200, { sandboxes: page.items.map(present), next_cursor: page.next });
       }
     }
 
@@ -276,9 +278,9 @@ export class FakeControlPlane {
         const limit = url.searchParams.has("limit") ? Number(url.searchParams.get("limit")) : 50;
         const items = [...this.snapshots.values()]
           .filter((s) => status === null || s.status === status)
-          .filter((s) => sandbox === null || s.sandbox_id === sandbox)
-          .slice(0, limit);
-        return sendJson(res, 200, { snapshots: items });
+          .filter((s) => sandbox === null || s.sandbox_id === sandbox);
+        const page = pageOf(items, url.searchParams.get("cursor"), limit);
+        return sendJson(res, 200, { snapshots: page.items, next_cursor: page.next });
       }
     }
     const match = /^\/([^/]+)$/.exec(rest);
@@ -516,4 +518,11 @@ function sendError(
   details?: Record<string, unknown>,
 ): void {
   sendJson(res, status, { error: { code, message, ...(details ? { details } : {}) } });
+}
+
+/** The fake's cursor is the offset of the next page. */
+function pageOf<T>(all: T[], cursor: string | null, limit: number) {
+  const start = cursor === null ? 0 : Number(cursor);
+  const end = start + limit;
+  return { items: all.slice(start, end), next: end < all.length ? String(end) : null };
 }

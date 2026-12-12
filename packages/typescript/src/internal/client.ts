@@ -2,6 +2,7 @@ import { SandboxApiError, SandboxTransportError } from "../errors.js";
 import { isSandboxGone } from "./errors.js";
 import { parseNdjson } from "./ndjson.js";
 import { TokenSource, type TokenProvider } from "./token.js";
+import { USER_AGENT } from "./user-agent.js";
 import {
   decodeDisk,
   decodeDiskList,
@@ -15,6 +16,7 @@ import {
   toProcessSpec,
 } from "./wire.js";
 import type {
+  ActivityOption,
   AttachDiskResult,
   Disk,
   DiskAttachInput,
@@ -79,7 +81,7 @@ interface Operation {
    * Bun extension Node ignores) so a quiet stream is only cut by `idleTimeoutMs`.
    */
   stream?: StreamRequestOptions;
-  options?: RequestOptions;
+  options?: RequestOptions & ActivityOption;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -236,7 +238,7 @@ export class SandboxClient {
     return { process: decodeProcess(body), created: response.status === 201 };
   }
 
-  getProcess(id: string, options?: RequestOptions): Promise<Process> {
+  getProcess(id: string, options?: RequestOptions & ActivityOption): Promise<Process> {
     return this.json(decodeProcess, {
       method: "GET",
       path: `/processes/${encodeURIComponent(id)}`,
@@ -330,14 +332,17 @@ export class SandboxClient {
    * stays open until the `exit` chunk. A transport failure mid-stream throws
    * `SandboxTransportError`; resume from the last seen offsets.
    */
-  streamOutput(id: string, options: StreamOutputOptions = {}): AsyncGenerator<OutputChunk> {
+  streamOutput(
+    id: string,
+    options: StreamOutputOptions & ActivityOption = {},
+  ): AsyncGenerator<OutputChunk> {
     return this.followOutput(id, options, noop);
   }
 
   /** `onOpen` runs once the agent has answered and before the first chunk is read. */
   private async *followOutput(
     id: string,
-    options: StreamOutputOptions,
+    options: StreamOutputOptions & ActivityOption,
     onOpen: () => void,
   ): AsyncGenerator<OutputChunk> {
     const { stream, stdoutFrom, stderrFrom, follow, idleTimeoutMs, ...request } = options;
@@ -640,7 +645,11 @@ function resolveBaseUrl(options: SandboxClientOptions): string {
 }
 
 function buildHeaders(op: Operation, token: string): Headers {
-  const headers = new Headers({ accept: "application/json", authorization: `Bearer ${token}` });
+  const headers = new Headers({
+    accept: "application/json",
+    authorization: `Bearer ${token}`,
+    "user-agent": USER_AGENT,
+  });
   if (op.contentType !== undefined) headers.set("content-type", op.contentType);
   if (op.options?.activity === "active") headers.set("X-Sandbox-Activity", "active");
   headers.set("x-request-id", crypto.randomUUID());

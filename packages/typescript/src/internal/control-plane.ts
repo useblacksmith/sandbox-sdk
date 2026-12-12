@@ -1,8 +1,6 @@
 /**
- * PROVISIONAL. The control-plane API (`/api/v1/sandboxes` on the Blacksmith
- * backend) is not signed off; this file is coded against its draft and is the
- * only part of the SDK expected to change when that API lands. Nothing here
- * talks to the agent.
+ * Client for the control-plane API (`/api/v1/sandboxes` on the Blacksmith
+ * backend). Nothing here talks to the agent.
  */
 import * as z from "zod";
 import { ControlPlaneError, SandboxError, SandboxTransportError } from "../errors.js";
@@ -18,7 +16,9 @@ import type {
   Snapshots,
 } from "../resources.js";
 import { HttpMachineImages, type RequestFn } from "./machine-images.js";
+import type { ListResponse } from "./pagination.js";
 import type { AgentToken } from "./token.js";
+import { USER_AGENT } from "./user-agent.js";
 
 const SandboxFailureResponse = z
   .object({
@@ -27,7 +27,7 @@ const SandboxFailureResponse = z
     message: z.string(),
     attempts: z.number().int().nonnegative(),
     distinct_nodes: z.number().int().nonnegative(),
-    occurred_at: z.string(),
+    occurred_at: z.string().pipe(z.coerce.date()),
   })
   .transform((failure) => ({
     source: failure.source,
@@ -50,6 +50,12 @@ const SandboxResponse = z.object({
   base_image: z.string().optional().catch(undefined),
   labels: z.array(z.string()).catch(() => []),
   last_error: z.string().optional().catch(undefined),
+  vcpu: z.number().optional().catch(undefined),
+  idle_timeout_seconds: z.number().optional().catch(undefined),
+  idle_delete_timeout_seconds: z.number().optional().catch(undefined),
+  ttl_expires_at: z.unknown().optional(),
+  last_activity_at: z.unknown().optional(),
+  status_changed_at: z.unknown().optional(),
 });
 
 export interface CreatedSandboxRecord extends SandboxRecord {
@@ -63,16 +69,21 @@ export interface MintedToken extends AgentToken {
   hostname: string;
 }
 
+/** `Snapshots` with `list` as the one request it makes; `Blacksmith` pages over it. */
+export interface ControlPlaneSnapshots extends Omit<Snapshots, "list"> {
+  list(options?: ImageSnapshotListOptions): Promise<ListResponse<ImageSnapshotRecord>>;
+}
+
 export interface SandboxControlPlane {
   create(options: SandboxCreateOptions): Promise<CreatedSandboxRecord>;
   get(id: string): Promise<SandboxRecord>;
-  list(options?: SandboxListOptions): Promise<SandboxRecord[]>;
+  list(options?: SandboxListOptions): Promise<ListResponse<SandboxRecord>>;
   pause(id: string): Promise<SandboxRecord>;
   resume(id: string): Promise<SandboxRecord>;
   delete(id: string): Promise<SandboxRecord>;
   mintToken(id: string): Promise<MintedToken>;
   /** `/api/v1/images/…`: things a sandbox can boot from. */
-  readonly images: { readonly snapshots: Snapshots };
+  readonly images: { readonly snapshots: ControlPlaneSnapshots };
 }
 
 const TerminalFailureDetails = z.object({
@@ -98,7 +109,6 @@ export function terminalFailureRecord(error: unknown): SandboxRecord | undefined
     labels: [],
     lastError:
       parsed.data.last_error === null ? error.message : parseSandboxFailure(parsed.data.last_error),
-    raw: { id: parsed.data.sandbox_id, status: "failed", last_error: parsed.data.last_error },
   };
 }
 
@@ -116,7 +126,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 
 export class HttpControlPlaneClient implements SandboxControlPlane {
   readonly baseUrl: string;
-  readonly images: { readonly snapshots: Snapshots };
+  readonly images: { readonly snapshots: ControlPlaneSnapshots };
   /** `/api/v1/machines`: images built from a script, which sandboxes boot as `bmi/<name>`. */
   readonly machineImages: Images;
   private readonly apiKey: string;
@@ -154,17 +164,21 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     return toRecord(await this.request("GET", `/api/v1/sandboxes/${encodeURIComponent(id)}`));
   }
 
-  async list(options: SandboxListOptions = {}): Promise<SandboxRecord[]> {
+  async list(options: SandboxListOptions = {}): Promise<ListResponse<SandboxRecord>> {
     const query = new URLSearchParams();
     if (options.state !== undefined) query.set("status", options.state);
     if (options.label !== undefined) query.set("label", options.label);
     if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.cursor !== undefined) query.set("cursor", options.cursor);
     const search = query.size === 0 ? "" : `?${query}`;
     const body = await this.request("GET", `/api/v1/sandboxes${search}`);
     const items = body.sandboxes;
     if (!Array.isArray(items))
       throw new SandboxError("control plane list response has no sandboxes[]");
-    return items.map((item) => toRecord(asObject(item)));
+    return toPage(
+      body,
+      items.map((item) => toRecord(asObject(item))),
+    );
   }
 
   async pause(id: string): Promise<SandboxRecord> {
@@ -213,6 +227,7 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.apiKey}`,
       Accept: "application/json",
+      "User-Agent": USER_AGENT,
       ...extraHeaders,
     };
     if (json !== undefined) headers["Content-Type"] = "application/json";
@@ -244,7 +259,7 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
   }
 }
 
-class HttpImageSnapshots implements Snapshots {
+class HttpImageSnapshots implements ControlPlaneSnapshots {
   constructor(private readonly request: RequestFn) {}
 
   async create(options: ImageSnapshotCreateOptions): Promise<ImageSnapshotRecord> {
@@ -260,17 +275,21 @@ class HttpImageSnapshots implements Snapshots {
     );
   }
 
-  async list(options: ImageSnapshotListOptions = {}): Promise<ImageSnapshotRecord[]> {
+  async list(options: ImageSnapshotListOptions = {}): Promise<ListResponse<ImageSnapshotRecord>> {
     const query = new URLSearchParams();
     if (options.state !== undefined) query.set("status", options.state);
     if (options.sandbox !== undefined) query.set("sandbox", options.sandbox);
     if (options.limit !== undefined) query.set("limit", String(options.limit));
+    if (options.cursor !== undefined) query.set("cursor", options.cursor);
     const search = query.size === 0 ? "" : `?${query}`;
     const body = await this.request("GET", `/api/v1/images/snapshots${search}`);
     const items = body.snapshots;
     if (!Array.isArray(items))
       throw new SandboxError("control plane list response has no snapshots[]");
-    return items.map((item) => toImageSnapshot(asObject(item)));
+    return toPage(
+      body,
+      items.map((item) => toImageSnapshot(asObject(item))),
+    );
   }
 
   async delete(id: string): Promise<ImageSnapshotRecord> {
@@ -337,7 +356,6 @@ function toCreateBody(options: SandboxCreateOptions): Record<string, unknown> {
     checkAttribute("tenant", options.tenant, TENANT_PATTERN, "letters");
     body.tenant = options.tenant;
   }
-  if (options.arch !== undefined) body.arch = options.arch;
   if (options.vcpu !== undefined) body.vcpu = options.vcpu;
   if (options.env !== undefined) body.env = options.env;
   if (options.labels !== undefined) body.labels = options.labels;
@@ -360,7 +378,6 @@ function toRecord(raw: Record<string, unknown>): SandboxRecord {
     state: data.status,
     createdAt: parseDate(data.created_at) ?? new Date(NaN),
     labels: data.labels,
-    raw,
   };
   if (data.hostname !== undefined) record.hostname = data.hostname;
   if (data.workload !== undefined) record.workload = data.workload;
@@ -369,6 +386,17 @@ function toRecord(raw: Record<string, unknown>): SandboxRecord {
   else if (data.base_image !== undefined) record.image = data.base_image;
   if (data.hostnames !== undefined) record.hostnames = data.hostnames;
   if (data.last_error !== undefined) record.lastError = parseSandboxFailure(data.last_error);
+  if (data.vcpu !== undefined) record.vcpu = data.vcpu;
+  if (data.idle_timeout_seconds !== undefined)
+    record.idleTimeoutSeconds = data.idle_timeout_seconds;
+  if (data.idle_delete_timeout_seconds !== undefined)
+    record.idleDeleteTimeoutSeconds = data.idle_delete_timeout_seconds;
+  const expiresAt = parseDate(data.ttl_expires_at);
+  if (expiresAt !== undefined) record.expiresAt = expiresAt;
+  const lastActivityAt = parseDate(data.last_activity_at);
+  if (lastActivityAt !== undefined) record.lastActivityAt = lastActivityAt;
+  const stateChangedAt = parseDate(data.status_changed_at);
+  if (stateChangedAt !== undefined) record.stateChangedAt = stateChangedAt;
   return record;
 }
 
@@ -432,6 +460,20 @@ function errorFromResponse(
     undefined,
     retryAfterMs,
   );
+}
+
+const ListPaging = z.object({ next_cursor: z.string().nullish() });
+
+function toPage<T>(body: Record<string, unknown>, items: T[]): ListResponse<T> {
+  const parsed = ListPaging.safeParse(body);
+  if (!parsed.success) {
+    throw new SandboxError("control plane list response has a malformed next_cursor", {
+      cause: parsed.error,
+    });
+  }
+  const page: ListResponse<T> = { items };
+  if (typeof parsed.data.next_cursor === "string") page.nextCursor = parsed.data.next_cursor;
+  return page;
 }
 
 function asObject(value: unknown): Record<string, unknown> {

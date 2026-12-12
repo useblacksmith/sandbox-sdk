@@ -22,6 +22,8 @@ export type {
   ImageSnapshotListOptions,
   ImageSnapshotRecord,
   ImageSnapshotState,
+  Page,
+  PagePromise,
   SandboxCreateOptions,
   SandboxCreateSettings,
   SandboxListOptions,

@@ -2,7 +2,7 @@
 
 TypeScript SDK for Blacksmith sandboxes: create a VM, run commands, move files,
 stream process output, expose ports on public hostnames, pause/resume/delete.
-Node >= 20, ESM, no runtime dependencies.
+Node >= 20, ESM.
 
 ## Install
 
@@ -43,6 +43,29 @@ await sandbox.delete();
 `bs.sandboxes.get(id)`, `list()` and `delete(id)` read and delete records
 without one. Create one `Blacksmith` and reuse it.
 
+`list()` is newest first. Loop over it to read every record: the next page is
+requested only when the loop reaches it, so breaking out early costs no more
+requests.
+
+```ts
+for await (const record of bs.sandboxes.list({ state: "running" })) {
+  console.log(record.id);
+}
+```
+
+Awaiting it gives the first page instead, to step through pages by hand. A page
+holds 50 records unless `limit` asks for another size, up to 200.
+
+```ts
+let page = await bs.sandboxes.list({ limit: 100 });
+console.log(page.items.length);
+while (page.hasNextPage()) page = await page.getNextPage();
+```
+
+Both read the same first request, so awaiting a list and then looping over it
+does not fetch the first page twice. To carry on in another process, pass a
+page's `nextCursor` as `cursor`. `bs.snapshots.list()` pages the same way.
+
 ## Workload and tenant
 
 `create` requires `workload`: the kind of work this sandbox does, such as
@@ -76,7 +99,9 @@ await bs.sandboxes.list({ label: "session-42" });
 ```
 
 Records from `get`, `list` and `delete` return them as `labels`, an empty array
-when the sandbox has none.
+when the sandbox has none. A record also has `vcpu`, `idleTimeoutSeconds`,
+`idleDeleteTimeoutSeconds`, `expiresAt`, `lastActivityAt` and `stateChangedAt`,
+each absent when the sandbox has no value for it.
 
 ## Lifetime
 
@@ -106,10 +131,9 @@ await bs.sandboxes.create({
 
 ## Exposed ports
 
-`exposePort(port)` gives a guest TCP port a public hostname,
-`port-<port>-<rand>-<sandbox_id>.<sandbox-domain>`, on which the host
-terminates TLS and reverse-proxies HTTP/1.1, WebSocket upgrades and streaming
-responses to the port inside the VM. The process must listen on `0.0.0.0` (or
+`exposePort(port)` gives a guest TCP port a public HTTPS hostname,
+`port-<port>-<rand>-<sandbox_id>.<sandbox-domain>`, that forwards HTTP/1.1,
+WebSocket upgrades and streaming responses to the port inside the VM. The process must listen on `0.0.0.0` (or
 `[::]`), not just loopback. Traffic on the hostname is **unauthenticated**: the
 8-letter `rand` in the hostname is the only secret, so treat `url` like a
 capability.
@@ -125,12 +149,11 @@ await sandbox.unexposePort(8080);
 
 `exposePort` is idempotent: a later call for the same port returns the same
 `hostname` and `createdAt`. Nothing checks that
-the port is listening; the hostname answers 502 until it is. The agent refuses
-its own shim port (`invalid_argument`) and more than 32 exposures (`conflict`);
-`unexposePort` on a port that is not exposed is `not_found`. Exposures are
-recorded on the sandbox's boot disk, so they survive pause/resume (the hostname
-is stable and its DNS record follows the sandbox) and disappear with the
-sandbox.
+the port is listening; the hostname answers 502 until it is. Port 8378 is
+reserved and cannot be exposed (`invalid_argument`), and a sandbox has at most
+32 exposures (`conflict`); `unexposePort` on a port that is not exposed is
+`not_found`. Exposures are recorded on the sandbox's boot disk, so they survive
+pause/resume with the same hostname and disappear with the sandbox.
 
 ## Image snapshots
 
@@ -149,9 +172,8 @@ await bs.snapshots.list({ state: "ready" });
 await bs.snapshots.delete(snapshot.id);
 ```
 
-A snapshot lives in the source sandbox's region and arch; children are created
-there too. After `expiresAt` the snapshot can no longer be used, and the backend
-deletes it.
+A snapshot lives in the source sandbox's region; children are created there
+too. After `expiresAt` the snapshot can no longer be used and is deleted.
 
 A snapshot depends on its source sandbox. Once the source is deleted and no
 sandbox created from the snapshot is left, the snapshot is deleted before
@@ -216,7 +238,7 @@ A sandbox has two HTTP surfaces and `Blacksmith` talks to both for you:
 
 - **Blacksmith API**: creates, lists, pauses, resumes and deletes sandboxes and
   mints short-lived agent tokens. Authenticated with your **org API key**.
-- **Agent**: the process inside the VM at
+- **Agent**: the sandbox's own API at
   `https://<sandbox_id>.<sandbox-domain>/v1`. Runs commands and processes,
   reads and writes files, streams output. Authenticated with a **per-sandbox
   token** minted by the Blacksmith API. The org API key is never sent to the
@@ -232,16 +254,15 @@ token's lifetime, and on a `401 token_expired` it refreshes once and retries
 the request; it never loops. A long-lived `Sandbox` keeps working across token
 expiry without any caller involvement.
 
-`POST /api/v1/sandboxes` returns the first token as `token` and `create`
-uses it, so a create fan-out costs one control-plane call per sandbox. Only
-refreshes hit `POST /api/v1/sandboxes/{id}/tokens`, which is capped at 30 mints
-per minute per sandbox and 600 per org.
+`create` receives the sandbox's first token in the same response, so a create
+fan-out costs one Blacksmith API call per sandbox. Only refreshes mint a token,
+which is capped at 30 mints per minute per sandbox and 600 per organization.
 
 Every `Sandbox` from the same `Blacksmith` instance shares one token
 per sandbox: `connect` reuses the last token minted (or returned by create) for
 that id until ~80% of its lifetime, and concurrent mints for one id share a
 request. A 429 makes that sandbox's mints fail with the same `ControlPlaneError`
-until its `Retry-After` passes, without asking the control plane again. Nothing
+until its `Retry-After` passes, without asking the Blacksmith API again. Nothing
 is retried for you.
 
 ## Errors
@@ -249,9 +270,9 @@ is retried for you.
 | Class                    | Meaning                                                                                                                                                                                                                                                                       |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SandboxApiError`        | The agent answered with an error envelope. Branch on `code` (`unauthorized`, `token_expired`, `forbidden`, `not_found`, `conflict`, `invalid_argument`, `timeout`, `unavailable`, `insufficient_storage`, `internal`); `status`, `details` and `requestId` are informational. |
-| `SandboxTransportError`  | No usable HTTP response: DNS not yet propagated after create/resume, TLS EOF, `ECONNRESET`, request timeout. Carries `method`, `url`, `attempts` and the `cause`.                                                                                                             |
-| `SandboxNotRunningError` | A `Sandbox` call hit a transport error and the control plane says the sandbox is not `running` (`state` tells you what it is, e.g. `paused`).                                                                                                                                 |
-| `ControlPlaneError`      | The control plane answered with an error. `status` and `code` are provisional. A 429 `concurrency_limit` means one of the organization's sandbox limits is used up; see [Limits](#limits). `retryAfterMs` says when to try again — the SDK does not retry it for you. |
+| `SandboxTransportError`  | No usable HTTP response: DNS failure, TLS EOF, `ECONNRESET`, request timeout. Carries `method`, `url`, `attempts` and the `cause`.                                                                                                             |
+| `SandboxNotRunningError` | A `Sandbox` call hit a transport error and the Blacksmith API says the sandbox is not `running` (`state` tells you what it is, e.g. `paused`).                                                                                                                                 |
+| `ControlPlaneError`      | The Blacksmith API answered with an error; branch on `status` and `code`. A 429 `concurrency_limit` means one of the organization's sandbox limits is used up; see [Limits](#limits). `retryAfterMs` says when to try again — the SDK does not retry it for you. |
 
 ### Limits
 
@@ -287,30 +308,26 @@ try {
 
 ### Retries
 
-The SDK retries agent transport errors with bounded backoff for idempotent
-calls only: every `GET`, `PUT /processes/{id}`, `PUT /ports/{port}`, every
-`DELETE` (a replay that finds the resource already gone counts as success) and `PUT /fs/file` when the body can be replayed (`Uint8Array` or `string`, not a
-`ReadableStream`).
+The SDK retries agent transport errors with bounded backoff for calls that are
+safe to repeat: `exec`, `startProcess`, `getProcess`, `listProcesses`,
+`killProcess`, `streamOutput`, `exposePort`, `listPorts`, `unexposePort`,
+`readFile`, `readFileStream`, `health`, and `writeFile` when the body can be
+replayed (`Uint8Array` or `string`, not a `ReadableStream`). A repeated
+`killProcess` or `unexposePort` that finds the resource already gone counts as
+success.
 
-`exec` is built on those: the SDK picks a process id (`exec-<uuid>`) and runs `PUT /processes/{id}` → `GET
-/processes/{id}/output?follow=true` → `DELETE /processes/{id}`. The agent keys
-processes by id, so a start whose reply was lost is replayed under the same id
-and the command still runs once; the output stream resumes from the last byte
-offsets after a cut. The agent's `POST /exec` is not used, because it carries no
-client id and cannot be retried safely. The `DELETE` runs once the call has its
-answer, or when the call's deadline or your `signal` cuts the command short; it
-is bounded to 5s in total, retries included.
+`exec` picks a process id (`exec-<uuid>`) before the first attempt, so a start
+whose reply was lost is replayed under the same id and the command still runs
+once; the output stream resumes from the last byte offsets after a cut. `exec`
+removes the process once the call has its answer, or when the call's deadline
+or your `signal` cuts the command short; that cleanup is bounded to 5s in
+total, retries included.
 
 `startProcess` works the same way: the SDK picks the id (`proc-<uuid>`) before
 the first attempt and returns it as `Process.id`, so its own retries start the
 command once. You do not choose process ids. A second `startProcess` call always
 starts a second process; keep the returned id, or find the process again with
 `listProcesses()`.
-
-This also covers a client that resolved a stale DNS answer right after create or
-resume: it reaches a host whose sandbox-router does not own the sandbox, the
-router holds the connection for a moment and then closes it without a byte, and
-the SDK sees a `SandboxTransportError` and tries again.
 
 `Sandbox` adds the "which side am I talking to" re-check on top: after a
 transport error it asks the API for the sandbox's state; if the sandbox is not `running` you get
@@ -350,13 +367,6 @@ for await (const chunk of sandbox.streamOutput("build", { follow: true, idleTime
 }
 ```
 
-## Control plane is provisional
-
-The `/api/v1/sandboxes` backend API is not finalized. `SandboxRecord`
-deliberately models only `id`, `state`, `hostname`, `hostnames`, `createdAt`,
-`lastError`, `workload`, `tenant`, `image` and `labels`;
-the full backend response is available as `raw`.
-
 ## Internal entry
 
 `@useblacksmith/sandbox/internal` exports the layers `Blacksmith` is built
@@ -364,69 +374,5 @@ from (`HttpControlPlaneClient`, `SandboxControlPlane`, `SandboxClient`,
 `TokenProvider`) and the `Sandbox` class itself, whose `Sandbox.create(cp, …)`
 and `Sandbox.connect(cp, …)` take a control plane. The main entry exports
 `Sandbox` as a type only: get one from `bs.sandboxes.create` or
-`bs.sandboxes.connect`. Blacksmith's own services use it. It is not covered by
-semver: pin an exact version if you import it.
-
-In the source, `src/internal/` holds everything only that entry exports. The
-main entry (`src/index.ts`) exports nothing from `src/internal/`: `Sandbox`
-there is an interface in `src/sandbox.ts`, which the class in
-`src/internal/sandbox.ts` implements. `test/entry.test.ts` checks this.
-
-## Agent spec
-
-The agent HTTP API is defined by `FastActions/fa` at
-`agent/sandboxapi/openapi.yaml`. This package vendors that spec under `spec/`
-and generates types into `src/generated/`.
-
-The generated types describe the wire and stay private. The types callers see
-are handwritten in `src/types.ts` and `src/errors.ts`, in camelCase with `Date`
-timestamps, so a spec or generator change cannot rename a public type. Two rules
-keep it that way, and `test/entry.test.ts` checks both:
-
-- No file outside `src/internal/` and `test/` imports or exports a generated type.
-- A file under `src/internal/` imports a generated type only to read agent JSON
-  or write a request body. Today that is `src/internal/wire.ts` alone, which
-  converts between the two shapes. Each imported name is listed in the test, so
-  adding one is a reviewed change.
-
-`wire.ts` parses each agent JSON body with a handwritten zod schema before
-converting it, so a body that departs from the spec throws a `SandboxError`
-naming the response, with the zod error as its `cause`.
-
-After a spec bump, a field the spec renames or removes fails the type check in
-`wire.ts`. A field the spec adds reaches callers once it is added to the
-handwritten type and its converter.
-
-## Development
-
-The SDK is developed in a Blacksmith-internal repository and mirrored to
-`packages/typescript` of
-[useblacksmith/sandbox-sdk](https://github.com/useblacksmith/sandbox-sdk) by
-Copybara as a pull request on every change. The mirror is output: file issues
-there; code changes land through the mirror.
-
-```sh
-pnpm install
-pnpm run generate    # regenerate src/generated from spec/agent-openapi.yaml
-pnpm run check:types
-pnpm run check:lint
-pnpm run test
-```
-
-## Vendored agent spec
-
-`spec/agent-openapi.yaml` is a byte-exact copy of the fa spec at the commit
-recorded in `spec/agent-openapi.source.json`. CI re-fetches that commit and
-fails if the vendored copy or `src/generated/` differs. The scripts below live
-in the monorepo only; they need access to `FastActions/fa`.
-
-```sh
-scripts/check-spec-drift                    # compare against fa (network)
-FA_DIR=~/fa scripts/check-spec-drift        # compare against a local fa clone
-scripts/check-spec-drift --skip-fetch       # only check src/generated is current
-
-scripts/bump-spec <fa-commit>               # re-vendor at a new commit and regenerate
-```
-
-Never edit `spec/agent-openapi.yaml` or `src/generated/` by hand; fa is the
-single source of truth and `bump-spec` is the only way the pin moves.
+`bs.sandboxes.connect`. This entry is not covered by semver: pin an exact
+version if you import it.

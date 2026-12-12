@@ -8,10 +8,14 @@ export interface ProcessSpec {
 }
 
 export interface RequestOptions {
-  activity?: "active";
   signal?: AbortSignal;
   /** Overrides the client's per-request timeout (ms). `0` disables it. */
   timeoutMs?: number;
+}
+
+/** Sent as `X-Sandbox-Activity: active` on a process status or output read. */
+export interface ActivityOption {
+  activity?: "active";
 }
 
 export interface StreamRequestOptions extends RequestOptions {
