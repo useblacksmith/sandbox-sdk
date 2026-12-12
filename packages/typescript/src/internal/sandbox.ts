@@ -23,6 +23,7 @@ import { isSandboxGone } from "./errors.js";
 import { sandboxTokens, type SandboxTokens, type SharedToken } from "./token-cache.js";
 import type { TokenProvider } from "./token.js";
 import type {
+  ActivityOption,
   Disk,
   DiskAttachInput,
   ExecOptions,
@@ -93,10 +94,9 @@ const READY_POLL_MAX_MS = 5_000;
 
 /** The record a sandbox keeps: the token `create` returned lives only in the token cache. */
 function withoutToken(created: CreatedSandboxRecord): SandboxRecord {
-  const record: CreatedSandboxRecord = { ...created, raw: { ...created.raw } };
+  const record: CreatedSandboxRecord = { ...created };
   delete record.token;
   delete record.replayed;
-  delete record.raw.token;
   return record;
 }
 
@@ -143,7 +143,7 @@ export class Sandbox implements PublicSandbox {
     }
     if (
       createOptions.idleDeleteTimeoutSeconds !== undefined &&
-      record.raw.idle_delete_timeout_seconds !== createOptions.idleDeleteTimeoutSeconds
+      record.idleDeleteTimeoutSeconds !== createOptions.idleDeleteTimeoutSeconds
     ) {
       // A fresh allocation without the policy would never be deleted. A keyed create may return
       // a sandbox another caller already holds, so delete it only when the record is known new.
@@ -370,7 +370,7 @@ export class Sandbox implements PublicSandbox {
     return process;
   }
 
-  getProcess(id: string, options?: RequestOptions): Promise<Process> {
+  getProcess(id: string, options?: RequestOptions & ActivityOption): Promise<Process> {
     return this.#withRecheck(() => this.#client.getProcess(id, options), {
       signal: options?.signal,
     });
@@ -425,7 +425,7 @@ export class Sandbox implements PublicSandbox {
 
   async *streamOutput(
     id: string,
-    options: StreamOutputOptions = {},
+    options: StreamOutputOptions & ActivityOption = {},
   ): AsyncGenerator<OutputChunk, void, undefined> {
     let stdoutFrom = options.stdoutFrom;
     let stderrFrom = options.stderrFrom;

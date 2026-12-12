@@ -105,7 +105,7 @@ describe("terminal control-plane failures", () => {
               message: failure.message,
               attempts: 3,
               distinctNodes: 2,
-              occurredAt: failure.occurred_at,
+              occurredAt: new Date(failure.occurred_at),
             }
           : (lastError ?? failure.message),
       );

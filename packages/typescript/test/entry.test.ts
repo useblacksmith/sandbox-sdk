@@ -6,6 +6,7 @@ import type {
   ErrorCode as WireErrorCode,
   ProcessState as WireProcessState,
 } from "../src/generated/types.gen.js";
+import type { RequestOptions } from "../src/index.js";
 import type { ProcessState } from "../src/types.js";
 
 const src = new URL("../src/", import.meta.url);
@@ -75,6 +76,10 @@ describe("main entry", () => {
   it("is reached from internal/ only through the Blacksmith facade", () => {
     const publicFiles = readdirSync(src).filter((name) => name.endsWith(".ts"));
     expect(publicFiles.filter(importsInternal)).toEqual(["blacksmith.ts"]);
+  });
+
+  it("has no activity option on a request", () => {
+    expectTypeOf<RequestOptions>().not.toHaveProperty("activity");
   });
 });
 

@@ -11,6 +11,7 @@ export { Sandbox } from "./sandbox.js";
 export type { PauseResumeWait, SandboxAttachOptions } from "./sandbox.js";
 export type { AgentToken, TokenProvider } from "./token.js";
 export type {
+  ActivityOption,
   AttachDiskResult,
   Disk,
   DiskAttachInput,

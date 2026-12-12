@@ -17,7 +17,7 @@ export interface SandboxFailure {
   message: string;
   attempts: number;
   distinctNodes: number;
-  occurredAt: string;
+  occurredAt: Date;
 }
 
 export interface SandboxRecord {
@@ -37,8 +37,16 @@ export interface SandboxRecord {
   image?: string;
   /** The labels the sandbox was created with; empty when it has none. */
   labels: string[];
-  /** The backend response as received. */
-  raw: Record<string, unknown>;
+  vcpu?: number;
+  /** Seconds without activity before the sandbox is paused; absent when it never is. */
+  idleTimeoutSeconds?: number;
+  /** Seconds paused before the sandbox is deleted; absent when it never is. */
+  idleDeleteTimeoutSeconds?: number;
+  /** When the sandbox's `ttlSeconds` deletes it; absent when it has no TTL. */
+  expiresAt?: Date;
+  lastActivityAt?: Date;
+  /** When the sandbox entered its current `state`. */
+  stateChangedAt?: Date;
 }
 
 export type SandboxCreateOptions = SandboxCreateSettings & {
@@ -90,7 +98,7 @@ export interface SandboxCreateSettings {
    *   - an empty string; leave `tenant` out instead
    */
   tenant?: string;
-  arch?: "amd64" | "arm64";
+  /** 1, 2, 4 or 8; default 2. Memory is 2 GB per vCPU. */
   vcpu?: number;
   env?: Record<string, string>;
   labels?: string[];
@@ -114,11 +122,29 @@ export interface SandboxCreateSettings {
   idempotencyKey?: string;
 }
 
+/** One page of a list, newest first. Iterating it yields its records, then those of every later page. */
+export interface Page<T> extends AsyncIterable<T> {
+  readonly items: T[];
+  /** Where the next page starts, to pass as `cursor` from another process; absent on the last page. */
+  readonly nextCursor?: string;
+  hasNextPage(): boolean;
+  /** Requests the page after this one. Throws on the last page. */
+  getNextPage(): Promise<Page<T>>;
+}
+
+/**
+ * A list call. `for await` yields every record, requesting each later page when the loop reaches
+ * it; `await` gives the first page. Both read the same first request.
+ */
+export interface PagePromise<T> extends Promise<Page<T>>, AsyncIterable<T> {}
+
 export interface SandboxListOptions {
   state?: SandboxState | (string & {});
   label?: string;
-  /** Newest first; the backend caps this. */
+  /** Records per page; the backend defaults to 50 and refuses more than 200. */
   limit?: number;
+  /** Start after a page read earlier: its `nextCursor`, with the same filters. */
+  cursor?: string;
 }
 
 export type ImageSnapshotState = "creating" | "ready" | "deleting" | "deleted" | "failed";
@@ -131,7 +157,7 @@ export interface ImageSnapshotRecord {
   sandboxId: string;
   /** Backend `status`; unknown values pass through untouched. */
   state: ImageSnapshotState | (string & {});
-  /** New sandboxes must be created in this region and arch. */
+  /** Sandboxes created from the snapshot boot in this region. */
   region: string;
   arch: string;
   sizeBytes?: number;
@@ -154,14 +180,16 @@ export interface ImageSnapshotListOptions {
   state?: ImageSnapshotState | (string & {});
   /** Only snapshots of this sandbox. */
   sandbox?: string;
-  /** Newest first; the backend caps this. */
+  /** Records per page; the backend defaults to 50 and refuses more than 200. */
   limit?: number;
+  /** Start after a page read earlier: its `nextCursor`, with the same filters. */
+  cursor?: string;
 }
 
 export interface Snapshots {
   create(options: ImageSnapshotCreateOptions): Promise<ImageSnapshotRecord>;
   get(id: string): Promise<ImageSnapshotRecord>;
-  list(options?: ImageSnapshotListOptions): Promise<ImageSnapshotRecord[]>;
+  list(options?: ImageSnapshotListOptions): PagePromise<ImageSnapshotRecord>;
   delete(id: string): Promise<ImageSnapshotRecord>;
 }
 

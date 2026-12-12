@@ -63,7 +63,7 @@ describe("HttpControlPlaneClient", () => {
       `${record.id}.sandboxes-legacy.test`,
     ]);
     expect(record.createdAt.getTime()).toBeGreaterThan(0);
-    expect(record.raw.status).toBe("running");
+    expect(record.idleDeleteTimeoutSeconds).toBe(604800);
     expect(record.token).toMatchObject({ token: "tok-1", hostname: record.hostname });
     expect(record.token?.expiresAt.getTime()).toBeGreaterThan(Date.now());
     expect(record.replayed).toBe(false);
@@ -101,13 +101,13 @@ describe("HttpControlPlaneClient", () => {
     const c = client();
 
     expect((await c.get(a.id)).state).toBe("running");
-    expect((await c.list()).map((r) => r.id).sort()).toEqual([a.id, b.id].sort());
+    expect((await c.list()).items.map((r) => r.id).sort()).toEqual([a.id, b.id].sort());
     expect((await c.pause(a.id)).state).toBe("paused");
     expect((await c.resume(a.id)).state).toBe("running");
     expect((await c.delete(b.id)).state).toBe("deleting");
   });
 
-  it("maps structured last_error and preserves the original wire response", async () => {
+  it("maps structured last_error", async () => {
     const failure = {
       source: "assigner",
       code: "node_boot_failed",
@@ -128,9 +128,39 @@ describe("HttpControlPlaneClient", () => {
       message: "node could not boot VM",
       attempts: 2,
       distinctNodes: 2,
-      occurredAt: "2026-10-23T10:00:00Z",
+      occurredAt: new Date("2026-10-23T10:00:00Z"),
     });
-    expect(record.raw.last_error).toBe(JSON.stringify(failure));
+  });
+
+  it("maps size, idle and TTL settings and timestamps, and exposes no other wire field", async () => {
+    const c = new HttpControlPlaneClient({
+      apiKey: "k",
+      fetch: async () =>
+        Response.json({
+          id: "sbx-1",
+          status: "paused",
+          region: "us-east",
+          current_vm_id: "vm-1",
+          vcpu: 4,
+          idle_timeout_seconds: 600,
+          idle_delete_timeout_seconds: null,
+          ttl_expires_at: "2026-10-31T02:22:04+00:00",
+          last_activity_at: "2026-10-01T02:30:00+00:00",
+          status_changed_at: "2026-10-01T03:00:00+00:00",
+          created_at: "2026-10-01T02:22:04+00:00",
+        }),
+    });
+    expect(await c.get("sbx-1")).toEqual({
+      id: "sbx-1",
+      state: "paused",
+      labels: [],
+      vcpu: 4,
+      idleTimeoutSeconds: 600,
+      expiresAt: new Date("2026-10-31T02:22:04Z"),
+      lastActivityAt: new Date("2026-10-01T02:30:00Z"),
+      stateChangedAt: new Date("2026-10-01T03:00:00Z"),
+      createdAt: new Date("2026-10-01T02:22:04Z"),
+    });
   });
 
   it.each([null, undefined])("omits an absent last_error (%s)", async (last_error) => {
@@ -166,6 +196,22 @@ describe("HttpControlPlaneClient", () => {
     expect(record.hostnames).toBeUndefined();
   });
 
+  it("pages through every sandbox with nextCursor", async () => {
+    const ids = [cp.seed().id, cp.seed().id, cp.seed().id];
+    const c = client();
+
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await c.list({ limit: 2, cursor });
+      seen.push(...page.items.map((r) => r.id));
+      cursor = page.nextCursor;
+    } while (cursor !== undefined);
+
+    expect(seen).toEqual(ids);
+    expect(cp.requests.map((r) => r.query)).toEqual(["?limit=2", "?limit=2&cursor=2"]);
+  });
+
   it("passes state, label and limit through as list query parameters", async () => {
     const running = cp.seed();
     running.labels = ["ci"];
@@ -175,12 +221,12 @@ describe("HttpControlPlaneClient", () => {
     const c = client();
 
     expect((await c.get(running.id)).labels).toEqual(["ci"]);
-    expect((await c.list()).map((r) => r.labels)).toEqual([["ci"], ["ci"], ["other"]]);
-    expect((await c.list({ state: "paused" })).map((r) => r.id)).toEqual([paused.id]);
-    expect((await c.list({ label: "ci" })).map((r) => r.id).sort()).toEqual(
+    expect((await c.list()).items.map((r) => r.labels)).toEqual([["ci"], ["ci"], ["other"]]);
+    expect((await c.list({ state: "paused" })).items.map((r) => r.id)).toEqual([paused.id]);
+    expect((await c.list({ label: "ci" })).items.map((r) => r.id).sort()).toEqual(
       [running.id, paused.id].sort(),
     );
-    expect(await c.list({ limit: 1 })).toHaveLength(1);
+    expect((await c.list({ limit: 1 })).items).toHaveLength(1);
     expect(cp.requests.at(-1)).toMatchObject({ method: "GET", path: "/api/v1/sandboxes" });
     expect(cp.requests.at(-1)!.query).toBe("?limit=1");
 
@@ -487,6 +533,17 @@ describe("HttpControlPlaneClient.images.snapshots", () => {
     expect(error).toMatchObject({ status: 422, code: "unknown_image" });
   });
 
+  it("pages through snapshots with nextCursor", async () => {
+    const ready = cp.seedSnapshot(cp.seed("paused"));
+    const failed = cp.seedSnapshot(cp.seed("paused"), "failed");
+
+    const first = await client().images.snapshots.list({ limit: 1 });
+    expect(first.items.map((s) => s.id)).toEqual([ready.id]);
+    const second = await client().images.snapshots.list({ limit: 1, cursor: first.nextCursor });
+    expect(second.items.map((s) => s.id)).toEqual([failed.id]);
+    expect(second.nextCursor).toBeUndefined();
+  });
+
   it("lists with status and sandbox filters, gets and deletes", async () => {
     const a = cp.seed("paused");
     const b = cp.seed("paused");
@@ -494,7 +551,8 @@ describe("HttpControlPlaneClient.images.snapshots", () => {
     const failed = cp.seedSnapshot(b, "failed");
 
     const all = await client().images.snapshots.list();
-    expect(all.map((s) => s.id)).toEqual([ready.id, failed.id]);
+    expect(all.items.map((s) => s.id)).toEqual([ready.id, failed.id]);
+    expect(all.nextCursor).toBeUndefined();
 
     await client().images.snapshots.list({ state: "ready", sandbox: a.id, limit: 5 });
     expect(cp.requests[1]).toMatchObject({

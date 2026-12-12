@@ -1,6 +1,8 @@
 import { HttpControlPlaneClient } from "./internal/control-plane.js";
+import { PagePromise } from "./internal/pagination.js";
 import type {
   Images,
+  PagePromise as PagePromiseOf,
   SandboxCreateOptions,
   SandboxListOptions,
   SandboxRecord,
@@ -66,7 +68,8 @@ export class Blacksmith {
     /** A handle on an existing sandbox. */
     connect(id: string, sandboxOptions?: SandboxOptions): Promise<Sandbox>;
     get(id: string): Promise<SandboxRecord>;
-    list(options?: SandboxListOptions): Promise<SandboxRecord[]>;
+    /** Newest first. `for await` yields every record; `await` gives the first page. */
+    list(options?: SandboxListOptions): PagePromiseOf<SandboxRecord>;
     delete(id: string): Promise<SandboxRecord>;
   };
   readonly snapshots: Snapshots;
@@ -94,10 +97,22 @@ export class Blacksmith {
       connect: async (id, sandboxOptions) =>
         generatedProcessIds(await SandboxHandle.connect(cp, id, withFetch(sandboxOptions))),
       get: (id) => cp.get(id),
-      list: (listOptions) => cp.list(listOptions),
+      list: (listOptions) =>
+        new PagePromise((cursor) =>
+          cp.list(cursor === undefined ? listOptions : { ...listOptions, cursor }),
+        ),
       delete: (id) => cp.delete(id),
     };
-    this.snapshots = cp.images.snapshots;
+    const snapshots = cp.images.snapshots;
+    this.snapshots = {
+      create: (createOptions) => snapshots.create(createOptions),
+      get: (id) => snapshots.get(id),
+      list: (listOptions) =>
+        new PagePromise((cursor) =>
+          snapshots.list(cursor === undefined ? listOptions : { ...listOptions, cursor }),
+        ),
+      delete: (id) => snapshots.delete(id),
+    };
     this.images = cp.machineImages;
   }
 }

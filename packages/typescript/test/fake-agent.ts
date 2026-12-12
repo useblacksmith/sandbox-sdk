@@ -27,7 +27,7 @@ const DISK_SLOTS = [2, 3, 4];
 const SHIM_PORT = 7777;
 
 /**
- * In-process stand-in for the fa host agent (spec/agent-openapi.yaml).
+ * In-process stand-in for the agent.
  * Processes really run via /bin/sh so output, exit codes and timing are real.
  * Auth accepts any token in `validTokens`; tokens in `expiredTokens` get
  * `token_expired`. `faults` lets tests destroy sockets before, during or instead
@@ -36,7 +36,12 @@ const SHIM_PORT = 7777;
 export class FakeAgent {
   readonly validTokens = new Set<string>();
   readonly expiredTokens = new Set<string>();
-  readonly requests: Array<{ method: string; path: string; authorization: string | null }> = [];
+  readonly requests: Array<{
+    method: string;
+    path: string;
+    authorization: string | null;
+    userAgent: string | null;
+  }> = [];
   /**
    * Each request pops one fault. `reset` destroys the socket before handling;
    * `lost-response` handles the request but destroys the socket instead of answering;
@@ -113,6 +118,7 @@ export class FakeAgent {
       method,
       path: url.pathname + url.search,
       authorization: req.headers.authorization ?? null,
+      userAgent: req.headers["user-agent"] ?? null,
     });
     res.setHeader("x-request-id", String(req.headers["x-request-id"] ?? `srv-${Date.now()}`));
 
