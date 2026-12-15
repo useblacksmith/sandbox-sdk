@@ -157,6 +157,10 @@ export class SandboxClient {
       rest.timeoutMs ?? execTimeoutMs(timeoutSeconds, this.timeoutMs),
       rest.signal,
     );
+    if (deadline.signal.aborted) {
+      deadline.clear();
+      throw deadline.signal.reason;
+    }
     const request: RequestOptions = { ...rest, signal: deadline.signal, timeoutMs: undefined };
     const called = Date.now();
     let cleanup = true;
@@ -823,6 +827,11 @@ class RequestTimeout implements IdleWatch {
   constructor(timeoutMs: number, upstream: AbortSignal | undefined) {
     this.signal = this.controller.signal;
     this.upstream = upstream;
+    // An already-aborted signal never fires again, so forward it now and arm nothing.
+    if (upstream?.aborted) {
+      this.controller.abort(upstream.reason);
+      return;
+    }
     upstream?.addEventListener("abort", this.onUpstreamAbort, { once: true });
     if (timeoutMs > 0) {
       this.timer = setTimeout(
