@@ -69,6 +69,11 @@ export function parseOutputEvent(value: unknown): OutputEvent {
   };
 }
 
+// `atob` exists on every runtime with fetch; Node's `Buffer` does not.
+function decodeBase64(encoded: string): Uint8Array {
+  return Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+}
+
 export function toOutputChunk(value: unknown): OutputChunk {
   const event = parseOutputEvent(value);
   switch (event.type) {
@@ -77,7 +82,7 @@ export function toOutputChunk(value: unknown): OutputChunk {
       return {
         type: event.type,
         offset: event.offset ?? 0,
-        data: new Uint8Array(Buffer.from(event.data ?? "", "base64")),
+        data: decodeBase64(event.data ?? ""),
       };
     case "gap":
       return {

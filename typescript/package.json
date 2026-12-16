@@ -8,7 +8,8 @@
     "node": ">=20"
   },
   "files": [
-    "dist"
+    "dist",
+    "src"
   ],
   "exports": {
     ".": {
@@ -23,7 +24,7 @@
     "fix:lint": "oxlint --type-aware . --fix"
   },
   "dependencies": {
-    "zod": "4.6.1"
+    "zod": "^4.6.1"
   },
   "devDependencies": {
     "@types/node": "22.20.2",

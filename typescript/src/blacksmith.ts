@@ -12,8 +12,17 @@ import { Sandbox as SandboxHandle, type SandboxAttachOptions } from "./internal/
 import type { Sandbox } from "./sandbox.js";
 import type { RequestOptions } from "./types.js";
 
+// Runtimes without a Node-style `process` have no environment to read, so the key is passed in.
+function environmentApiKey(): string | undefined {
+  const runtime: { process?: { env?: Record<string, string | undefined> } } = globalThis;
+  return runtime.process?.env?.BLACKSMITH_API_KEY;
+}
+
 export interface BlacksmithOptions {
-  /** Org API key. Default `process.env.BLACKSMITH_API_KEY`. Sent only to the Blacksmith API, never to a sandbox. */
+  /**
+   * Org API key. Default `process.env.BLACKSMITH_API_KEY`; required on a runtime with no
+   * `process`. Sent only to the Blacksmith API, never to a sandbox.
+   */
   apiKey?: string;
   /** Blacksmith API origin. Default `https://api.blacksmith.sh`. */
   baseUrl?: string;
@@ -81,7 +90,7 @@ export class Blacksmith {
   readonly images: Images;
 
   constructor(options: BlacksmithOptions = {}) {
-    const apiKey = options.apiKey ?? process.env.BLACKSMITH_API_KEY;
+    const apiKey = options.apiKey ?? environmentApiKey();
     if (!apiKey) throw new TypeError("apiKey is required: pass it or set BLACKSMITH_API_KEY");
     const { timeoutMs } = options;
     if (timeoutMs !== undefined && timeoutMs > 0 && timeoutMs < MIN_SAFE_TIMEOUT_MS) {
