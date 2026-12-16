@@ -16,7 +16,11 @@ npm install @useblacksmith/sandbox
 import { Blacksmith } from "@useblacksmith/sandbox";
 
 const bs = new Blacksmith(); // reads BLACKSMITH_API_KEY; or new Blacksmith({ apiKey })
-const sandbox = await bs.sandboxes.create({ image: "ubuntu24", workload: "ci-repro" });
+const sandbox = await bs.sandboxes.create({
+  image: "ubuntu24",
+  workload: "sdk-quickstart",
+  labels: ["sdk=typescript"],
+});
 
 const { exitCode, timedOut, stdout } = await sandbox.exec({ cmd: ["uname", "-a"] });
 console.log(timedOut ? "timed out" : exitCode, stdout);
@@ -68,34 +72,43 @@ page's `nextCursor` as `cursor`. `bs.snapshots.list()` pages the same way.
 
 ## Workload and tenant
 
-`create` requires `workload`: the kind of work this sandbox does, such as
-`agent-session`, `test-runner` or `pr-review`. Blacksmith reports usage per
-workload, so a clear, stable name lets you see what each kind of work costs.
-Keep the set small and reuse values: a name used by one sandbox tells you
-nothing.
+`create` requires `workload`: what this sandbox runs, such as
+`playwright-e2e-chromium`, `pandas-csv-analysis` or `coding-agent-pr-review`.
+Name the tool and the job it does: `tests` or `agent` lumps together work that
+costs very different amounts. Blacksmith reports usage per workload, so a
+clear, stable name lets you see what each kind of work costs. Keep the set as
+large as the number of distinct workload shapes you have. Higher cardinality
+identifiers can be added in `labels`.
 
 `tenant` is optional: whose work this is, when you run sandboxes on behalf of
 your own customers or teams, such as `acme`. Use a stable id or name, and
 always send it in the same form. Leave it out when every sandbox is your own.
 
 ```ts
-await bs.sandboxes.create({ image: "ubuntu24", workload: "test-runner", tenant: "acme" });
+await bs.sandboxes.create({
+  image: "ubuntu24",
+  workload: "pandas-csv-analysis",
+  tenant: "acme",
+  labels: ["runtime=python3.12", "input-size=100mb-1gb"],
+});
 ```
 
 Both are letters, digits, `.`, `_` and `-`, start with a letter or digit, and
 are at most 1024 characters; `workload` is lowercase only. `create` throws
 a `TypeError` for a value that breaks these rules before any request is sent. The record returns
-them as `workload` and `tenant`. Anything that differs per sandbox (a session
-id, a branch) belongs in `labels`.
+them as `workload` and `tenant`. Anything that differs between
+sandboxes of one workload belongs in `labels`, written as `key=value`: what the
+work runs against (`repo=acme/storefront`, `suite=checkout`) and ids you use to
+lookup sandboxes (`run=8841`).
 
 ```ts
 const sandbox = await bs.sandboxes.create({
   image: "ubuntu24",
-  workload: "agent-session",
-  labels: ["session-42"],
+  workload: "playwright-e2e-chromium",
+  labels: ["repo=acme/storefront", "suite=checkout", "shard=3of8", "run=8841"],
 });
-(await bs.sandboxes.get(sandbox.id)).labels; // ["session-42"]
-await bs.sandboxes.list({ label: "session-42" });
+(await bs.sandboxes.get(sandbox.id)).labels; // the same four labels
+await bs.sandboxes.list({ label: "run=8841" }); // every shard of that run
 ```
 
 Records from `get`, `list` and `delete` return them as `labels`, an empty array
@@ -123,7 +136,8 @@ a sandbox created without them runs until you delete it.
 ```ts
 await bs.sandboxes.create({
   image: "ubuntu24",
-  workload: "agent-session",
+  workload: "coding-agent-interactive-session",
+  labels: ["repo=acme/api", "lang=go"],
   idleTimeoutSeconds: 15 * 60,
   idleDeleteTimeoutSeconds: 24 * 60 * 60,
   ttlSeconds: 7 * 24 * 60 * 60,
@@ -167,7 +181,11 @@ time (7 days by default) so new sandboxes can start from it. The source must be
 await sandbox.pause(); // resolves once the boot disk is kept
 const snapshot = await bs.snapshots.create({ sandboxId: sandbox.id, ttlSeconds: 86_400 });
 
-const child = await bs.sandboxes.create({ image: snapshot.id, workload: "ci-repro" });
+const child = await bs.sandboxes.create({
+  image: snapshot.id,
+  workload: "agent-eval-swe-bench",
+  labels: ["suite=verified", "repo=django/django"],
+});
 
 await bs.snapshots.list({ state: "ready" });
 await bs.snapshots.delete(snapshot.id);
@@ -192,7 +210,7 @@ boot it, with what to pass as `image`.
 
 ```ts
 const run = await bs.images.run({
-  name: "web-ci",
+  name: "storefront-preview",
   base: "ubuntu-24.04",
   arch: "amd64",
   buildScript: "sudo apt-get install -y jq\n",
@@ -202,7 +220,11 @@ const run = await bs.images.run({
 await run.wait(); // throws ImageBuildError unless the script exits 0
 const image = await bs.images.publish(run.id);
 
-const sandbox = await bs.sandboxes.create({ image, workload: "ci-repro" });
+const sandbox = await bs.sandboxes.create({
+  image,
+  workload: "nextjs-preview-server",
+  labels: ["repo=acme/storefront", "pr=1287"],
+});
 ```
 
 `run.output()` yields the script's output as `sandbox.streamOutput` yields a
@@ -367,7 +389,11 @@ that are being created or ready, and `snapshots.create` past that is a 429
 
 ```ts
 try {
-  await bs.sandboxes.create({ image: "ubuntu24", workload: "ci-repro" });
+  await bs.sandboxes.create({
+    image: "ubuntu24",
+    workload: "headless-chromium-pdf-render",
+    labels: ["template=invoice"],
+  });
 } catch (err) {
   const limit = concurrencyLimit(err);
   if (limit?.scope === "sandboxes") {
@@ -453,7 +479,12 @@ then leaves two sandboxes running, and only the second is known to the caller.
 
 ```ts
 const idempotencyKey = crypto.randomUUID();
-const options = { image: "ubuntu24", workload: "ci-repro", idempotencyKey };
+const options = {
+  image: "ubuntu24",
+  workload: "go-integration-tests-postgres",
+  labels: ["repo=acme/api", "pkg=internal/billing"],
+  idempotencyKey,
+};
 
 let sandbox: Sandbox;
 try {

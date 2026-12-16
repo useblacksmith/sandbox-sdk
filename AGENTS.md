@@ -1,11 +1,76 @@
-## Everything here is public
+## Choosing `workload`, `tenant` and `labels`
 
-This directory is the root of the public repository
-[useblacksmith/sandbox-sdk](https://github.com/useblacksmith/sandbox-sdk). It is
-edited in Blacksmith's internal monorepo and copied out with Copybara, so write
-every file and comment in it for an outside reader: no internal
-service names, hostnames, repository paths, ticket ids or links that need a
-Blacksmith login.
+Every `sandboxes.create` call takes three fields that describe the sandbox.
+
+| Field      | Required | What it names                                  | Distinct values                 | Example                                          |
+| ---------- | -------- | ---------------------------------------------- | ------------------------------- | ------------------------------------------------ |
+| `workload` | yes      | What the sandbox runs                          | One per distinct workload shape | `playwright-e2e-chromium`, `pandas-csv-analysis` |
+| `tenant`   | no       | Whose work it is                               | One per customer or team        | `acme`, `cus_Nf3x9`                              |
+| `labels`   | no       | What differs between sandboxes of one workload | Unbounded                       | `repo=acme/storefront`, `run=8841`               |
+
+### `workload`
+
+Usage is reported per workload, so its value is how the account owner sees
+what each kind of work costs.
+
+- Name the tool and the job it does: `playwright-e2e-chromium`,
+  `go-integration-tests-postgres`, `coding-agent-pr-review`,
+  `headless-chromium-pdf-render`. A name like `tests`, `agent` or `job` lumps
+  together work that costs very different amounts.
+- Keep the set as large as the number of distinct workload shapes the codebase
+  has. Before adding a value, search for existing `workload:` values: reuse one
+  when the sandbox runs the same thing, and add one when it runs something
+  different.
+- Write it as a string literal or a constant. Higher cardinality identifiers
+  such as a session id, branch or timestamp go in `labels`.
+- Lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit,
+  at most 1024 characters.
+
+### `tenant`
+
+Set it only when the code runs sandboxes on behalf of the account's own
+customers or teams; leave it out when every sandbox is the account's own.
+
+- Use the stable id the codebase already has for that customer, and always send
+  it in the same form. Case matters: `Acme` and `acme` are two tenants.
+- Letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most
+  1024 characters. An email address, URL or `org:123` is rejected, so send an
+  id instead of sanitizing one of those.
+- Never pass an empty string. Omit the field.
+
+### `labels`
+
+Labels carry what differs between sandboxes of one workload, and
+`sandboxes.list({ label })` finds the sandboxes carrying exactly that label.
+
+- Write each one as `key=value`: what the work runs against
+  (`repo=acme/storefront`, `suite=checkout`, `shard=3of8`) and ids you use to
+  lookup sandboxes (`run=8841`, `session=42`).
+- At most 64 labels per sandbox, each 1 to 128 characters of letters, digits,
+  `_`, `.`, `:`, `/`, `=` and `-`, with no duplicates.
+- Labels are set at `create` and cannot be changed afterwards.
+- A label is visible to anyone who can list the account's sandboxes. Do not put
+  secrets or personal data in one.
+
+```ts
+const sandbox = await bs.sandboxes.create({
+  image: "ubuntu24",
+  workload: "playwright-e2e-chromium",
+  tenant: customer.id,
+  labels: [
+    `repo=${repository.fullName}`,
+    `suite=${suite.name}`,
+    `shard=${shard.index}of${shard.total}`,
+    `run=${run.id}`,
+  ],
+});
+
+await bs.sandboxes.list({ label: `run=${run.id}` }); // every shard of that run
+```
+
+`create` throws a `TypeError` for an invalid `workload` or `tenant` before any
+request is sent. Fix the value; do not catch the error and retry with a
+fallback.
 
 ## Customer privacy before publication
 
