@@ -1,9 +1,14 @@
 /**
- * Client for the control-plane API (`/api/v1/sandboxes` on the Blacksmith
- * backend). Nothing here talks to the agent.
+ * Client for `/api/v1/sandboxes` on the Blacksmith API. Nothing here talks to the agent.
  */
 import * as z from "zod";
-import { ControlPlaneError, SandboxError, SandboxTransportError } from "../errors.js";
+import {
+  ApiError,
+  BlacksmithError,
+  SandboxError,
+  TimeoutError,
+  TransportError,
+} from "../errors.js";
 import type {
   ImageSnapshotCreateOptions,
   ImageSnapshotListOptions,
@@ -18,6 +23,7 @@ import type {
 import { HttpMachineImages, type RequestFn } from "./machine-images.js";
 import type { ListResponse } from "./pagination.js";
 import type { AgentToken } from "./token.js";
+import type { RequestOptions } from "../types.js";
 import { USER_AGENT } from "./user-agent.js";
 
 const SandboxFailureResponse = z
@@ -48,6 +54,7 @@ const SandboxResponse = z.object({
   tenant: z.string().optional().catch(undefined),
   image: z.string().optional().catch(undefined),
   base_image: z.string().optional().catch(undefined),
+  image_version: z.string().optional().catch(undefined),
   labels: z.array(z.string()).catch(() => []),
   last_error: z.string().optional().catch(undefined),
   vcpu: z.number().optional().catch(undefined),
@@ -56,6 +63,21 @@ const SandboxResponse = z.object({
   ttl_expires_at: z.unknown().optional(),
   last_activity_at: z.unknown().optional(),
   status_changed_at: z.unknown().optional(),
+});
+
+const WireDate = z.string().pipe(z.coerce.date());
+
+const ImageSnapshotResponse = z.object({
+  id: z.string(),
+  sandbox_id: z.string(),
+  status: z.string(),
+  region: z.string(),
+  arch: z.string(),
+  size_bytes: z.number().optional().catch(undefined),
+  expires_at: WireDate,
+  last_error: z.string().optional().catch(undefined),
+  status_changed_at: WireDate,
+  created_at: WireDate,
 });
 
 export interface CreatedSandboxRecord extends SandboxRecord {
@@ -71,17 +93,26 @@ export interface MintedToken extends AgentToken {
 
 /** `Snapshots` with `list` as the one request it makes; `Blacksmith` pages over it. */
 export interface ControlPlaneSnapshots extends Omit<Snapshots, "list"> {
-  list(options?: ImageSnapshotListOptions): Promise<ListResponse<ImageSnapshotRecord>>;
+  list(
+    options?: ImageSnapshotListOptions,
+    requestOptions?: RequestOptions,
+  ): Promise<ListResponse<ImageSnapshotRecord>>;
 }
 
 export interface SandboxControlPlane {
-  create(options: SandboxCreateOptions): Promise<CreatedSandboxRecord>;
-  get(id: string): Promise<SandboxRecord>;
-  list(options?: SandboxListOptions): Promise<ListResponse<SandboxRecord>>;
-  pause(id: string): Promise<SandboxRecord>;
-  resume(id: string): Promise<SandboxRecord>;
-  delete(id: string): Promise<SandboxRecord>;
-  mintToken(id: string): Promise<MintedToken>;
+  create(
+    options: SandboxCreateOptions,
+    requestOptions?: RequestOptions,
+  ): Promise<CreatedSandboxRecord>;
+  get(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  list(
+    options?: SandboxListOptions,
+    requestOptions?: RequestOptions,
+  ): Promise<ListResponse<SandboxRecord>>;
+  pause(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  resume(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  delete(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  mintToken(id: string, requestOptions?: RequestOptions): Promise<MintedToken>;
   /** `/api/v1/images/…`: things a sandbox can boot from. */
   readonly images: { readonly snapshots: ControlPlaneSnapshots };
 }
@@ -93,10 +124,10 @@ const TerminalFailureDetails = z.object({
 
 export function terminalFailureRecord(error: unknown): SandboxRecord | undefined {
   if (
-    !(error instanceof ControlPlaneError) ||
+    !(error instanceof ApiError && error.source === "control_plane") ||
     error.status !== 409 ||
     error.code !== "invalid_state" ||
-    error.sandboxStatus !== "failed"
+    error.sandboxState !== "failed"
   ) {
     return undefined;
   }
@@ -115,7 +146,7 @@ export function terminalFailureRecord(error: unknown): SandboxRecord | undefined
 export interface HttpControlPlaneClientOptions {
   /** Org API key; sent only to the control plane, never to an agent. */
   apiKey: string;
-  /** Backend origin. Default `https://api.blacksmith.sh`. */
+  /** Blacksmith API origin. Default `https://api.blacksmith.sh`. */
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
@@ -139,13 +170,17 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.images = { snapshots: new HttpImageSnapshots((m, p, j) => this.request(m, p, j)) };
-    this.machineImages = new HttpMachineImages((m, p, j, timeoutMs, signal) =>
-      this.request(m, p, j, {}, timeoutMs, signal),
+    this.images = { snapshots: new HttpImageSnapshots((m, p, j, o) => this.request(m, p, j, o)) };
+    this.machineImages = new HttpMachineImages(
+      (m, p, j, o, h) => this.request(m, p, j, o, h),
+      this.timeoutMs,
     );
   }
 
-  async create(options: SandboxCreateOptions): Promise<CreatedSandboxRecord> {
+  async create(
+    options: SandboxCreateOptions,
+    requestOptions?: RequestOptions,
+  ): Promise<CreatedSandboxRecord> {
     const headers: Record<string, string> = {};
     if (options.idempotencyKey !== undefined) headers["Idempotency-Key"] = options.idempotencyKey;
     const { body, response } = await this.send(
@@ -153,6 +188,7 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
       "/api/v1/sandboxes",
       toCreateBody(options),
       headers,
+      requestOptions,
     );
     const record: CreatedSandboxRecord = toRecord(body);
     if (body.token !== undefined) record.token = toMintedToken(asObject(body.token));
@@ -160,58 +196,53 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     return record;
   }
 
-  async get(id: string): Promise<SandboxRecord> {
-    return toRecord(await this.request("GET", `/api/v1/sandboxes/${encodeURIComponent(id)}`));
+  async get(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord> {
+    const path = `/api/v1/sandboxes/${encodeURIComponent(id)}`;
+    return toRecord(await this.request("GET", path, undefined, requestOptions));
   }
 
-  async list(options: SandboxListOptions = {}): Promise<ListResponse<SandboxRecord>> {
+  async list(
+    options: SandboxListOptions = {},
+    requestOptions?: RequestOptions,
+  ): Promise<ListResponse<SandboxRecord>> {
     const query = new URLSearchParams();
     if (options.state !== undefined) query.set("status", options.state);
     if (options.label !== undefined) query.set("label", options.label);
     if (options.limit !== undefined) query.set("limit", String(options.limit));
     if (options.cursor !== undefined) query.set("cursor", options.cursor);
     const search = query.size === 0 ? "" : `?${query}`;
-    const body = await this.request("GET", `/api/v1/sandboxes${search}`);
-    const items = body.sandboxes;
-    if (!Array.isArray(items))
-      throw new SandboxError("control plane list response has no sandboxes[]");
-    return toPage(
-      body,
-      items.map((item) => toRecord(asObject(item))),
-    );
+    const body = await this.request("GET", `/api/v1/sandboxes${search}`, undefined, requestOptions);
+    return toPage(body, listItems(body, "sandboxes").map(toRecord));
   }
 
-  async pause(id: string): Promise<SandboxRecord> {
-    return toRecord(
-      await this.request("POST", `/api/v1/sandboxes/${encodeURIComponent(id)}/pause`),
-    );
+  async pause(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord> {
+    const path = `/api/v1/sandboxes/${encodeURIComponent(id)}/pause`;
+    return toRecord(await this.request("POST", path, undefined, requestOptions));
   }
 
-  async resume(id: string): Promise<SandboxRecord> {
-    return toRecord(
-      await this.request("POST", `/api/v1/sandboxes/${encodeURIComponent(id)}/resume`),
-    );
+  async resume(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord> {
+    const path = `/api/v1/sandboxes/${encodeURIComponent(id)}/resume`;
+    return toRecord(await this.request("POST", path, undefined, requestOptions));
   }
 
-  async delete(id: string): Promise<SandboxRecord> {
-    return toRecord(await this.request("DELETE", `/api/v1/sandboxes/${encodeURIComponent(id)}`));
+  async delete(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord> {
+    const path = `/api/v1/sandboxes/${encodeURIComponent(id)}`;
+    return toRecord(await this.request("DELETE", path, undefined, requestOptions));
   }
 
-  async mintToken(id: string): Promise<MintedToken> {
-    return toMintedToken(
-      await this.request("POST", `/api/v1/sandboxes/${encodeURIComponent(id)}/tokens`, {}),
-    );
+  async mintToken(id: string, requestOptions?: RequestOptions): Promise<MintedToken> {
+    const path = `/api/v1/sandboxes/${encodeURIComponent(id)}/tokens`;
+    return toMintedToken(await this.request("POST", path, {}, requestOptions));
   }
 
   private async request(
     method: "GET" | "POST" | "DELETE",
     path: string,
     json?: Record<string, unknown>,
-    extraHeaders: Record<string, string> = {},
-    timeoutMs = this.timeoutMs,
-    signal?: AbortSignal,
+    options?: RequestOptions,
+    headers: Record<string, string> = {},
   ): Promise<Record<string, unknown>> {
-    return (await this.send(method, path, json, extraHeaders, timeoutMs, signal)).body;
+    return (await this.send(method, path, json, headers, options)).body;
   }
 
   private async send(
@@ -219,9 +250,11 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     path: string,
     json?: Record<string, unknown>,
     extraHeaders: Record<string, string> = {},
-    timeoutMs = this.timeoutMs,
-    signal?: AbortSignal,
+    options: RequestOptions = {},
   ): Promise<{ body: Record<string, unknown>; response: Response }> {
+    const { signal } = options;
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const timeout = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
     signal?.throwIfAborted();
     const url = this.baseUrl + path;
     const headers: Record<string, string> = {
@@ -233,26 +266,28 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     if (json !== undefined) headers["Content-Type"] = "application/json";
 
     let response: Response;
+    let text: string;
     try {
       response = await this.fetchImpl(url, {
         method,
         headers,
         body: json === undefined ? undefined : JSON.stringify(json),
-        signal: signal
-          ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-          : AbortSignal.timeout(timeoutMs),
+        signal: signal && timeout ? AbortSignal.any([signal, timeout]) : (signal ?? timeout),
       });
+      text = await response.text();
     } catch (error) {
       signal?.throwIfAborted();
-      throw new SandboxTransportError(method, url, 1, error);
+      if (timeout?.aborted) {
+        throw new TimeoutError(
+          `${method} ${url} failed after 1 attempt(s): request timed out after ${timeoutMs}ms`,
+          timeoutMs,
+          { cause: error },
+        );
+      }
+      throw new TransportError(method, url, 1, error);
     }
-
-    const text = await response.text();
     if (!response.ok) {
-      const retryAfter = response.headers.get("Retry-After");
-      const retryAfterMs =
-        retryAfter !== null && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : undefined;
-      throw errorFromResponse(response.status, text, retryAfterMs);
+      throw ApiError.fromResponse("control_plane", response.status, text, response.headers);
     }
     const body = text.trim() === "" ? {} : asObject(JSON.parse(text));
     return { body, response };
@@ -262,74 +297,72 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
 class HttpImageSnapshots implements ControlPlaneSnapshots {
   constructor(private readonly request: RequestFn) {}
 
-  async create(options: ImageSnapshotCreateOptions): Promise<ImageSnapshotRecord> {
-    if (!options.sandbox) throw new TypeError("sandbox is required");
-    const body: Record<string, unknown> = { sandbox: options.sandbox };
+  async create(
+    options: ImageSnapshotCreateOptions,
+    requestOptions?: RequestOptions,
+  ): Promise<ImageSnapshotRecord> {
+    if (!options.sandboxId) throw new TypeError("sandboxId is required");
+    const body: Record<string, unknown> = { sandbox: options.sandboxId };
     if (options.ttlSeconds !== undefined) body.ttl_seconds = options.ttlSeconds;
-    return toImageSnapshot(await this.request("POST", "/api/v1/images/snapshots", body));
-  }
-
-  async get(id: string): Promise<ImageSnapshotRecord> {
     return toImageSnapshot(
-      await this.request("GET", `/api/v1/images/snapshots/${encodeURIComponent(id)}`),
+      await this.request("POST", "/api/v1/images/snapshots", body, requestOptions),
     );
   }
 
-  async list(options: ImageSnapshotListOptions = {}): Promise<ListResponse<ImageSnapshotRecord>> {
+  async get(id: string, requestOptions?: RequestOptions): Promise<ImageSnapshotRecord> {
+    const path = `/api/v1/images/snapshots/${encodeURIComponent(id)}`;
+    return toImageSnapshot(await this.request("GET", path, undefined, requestOptions));
+  }
+
+  async list(
+    options: ImageSnapshotListOptions = {},
+    requestOptions?: RequestOptions,
+  ): Promise<ListResponse<ImageSnapshotRecord>> {
     const query = new URLSearchParams();
     if (options.state !== undefined) query.set("status", options.state);
-    if (options.sandbox !== undefined) query.set("sandbox", options.sandbox);
+    if (options.sandboxId !== undefined) query.set("sandbox", options.sandboxId);
     if (options.limit !== undefined) query.set("limit", String(options.limit));
     if (options.cursor !== undefined) query.set("cursor", options.cursor);
     const search = query.size === 0 ? "" : `?${query}`;
-    const body = await this.request("GET", `/api/v1/images/snapshots${search}`);
-    const items = body.snapshots;
-    if (!Array.isArray(items))
-      throw new SandboxError("control plane list response has no snapshots[]");
-    return toPage(
-      body,
-      items.map((item) => toImageSnapshot(asObject(item))),
+    const body = await this.request(
+      "GET",
+      `/api/v1/images/snapshots${search}`,
+      undefined,
+      requestOptions,
     );
+    return toPage(body, listItems(body, "snapshots").map(toImageSnapshot));
   }
 
-  async delete(id: string): Promise<ImageSnapshotRecord> {
-    return toImageSnapshot(
-      await this.request("DELETE", `/api/v1/images/snapshots/${encodeURIComponent(id)}`),
-    );
+  async delete(id: string, requestOptions?: RequestOptions): Promise<ImageSnapshotRecord> {
+    const path = `/api/v1/images/snapshots/${encodeURIComponent(id)}`;
+    return toImageSnapshot(await this.request("DELETE", path, undefined, requestOptions));
   }
 }
 
 function toImageSnapshot(raw: Record<string, unknown>): ImageSnapshotRecord {
-  const { id, sandbox_id: sandboxId, status: state, region, arch } = raw;
-  const expiresAt = parseDate(raw.expires_at);
-  const createdAt = parseDate(raw.created_at);
-  if (
-    typeof id !== "string" ||
-    typeof sandboxId !== "string" ||
-    typeof state !== "string" ||
-    typeof region !== "string" ||
-    typeof arch !== "string" ||
-    !expiresAt ||
-    !createdAt
-  ) {
-    throw new SandboxError("control plane image snapshot response is missing required fields");
+  const parsed = ImageSnapshotResponse.safeParse(raw);
+  if (!parsed.success) {
+    throw new BlacksmithError("control plane image snapshot response is missing required fields", {
+      cause: parsed.error,
+    });
   }
+  const data = parsed.data;
   const record: ImageSnapshotRecord = {
-    id,
-    sandboxId,
-    state,
-    region,
-    arch,
-    expiresAt,
-    createdAt,
-    raw,
+    id: data.id,
+    sandboxId: data.sandbox_id,
+    state: data.status,
+    region: data.region,
+    arch: data.arch,
+    expiresAt: data.expires_at,
+    createdAt: data.created_at,
+    stateChangedAt: data.status_changed_at,
   };
-  if (typeof raw.size_bytes === "number") record.sizeBytes = raw.size_bytes;
-  if (typeof raw.last_error === "string") record.lastError = raw.last_error;
+  if (data.size_bytes !== undefined) record.sizeBytes = data.size_bytes;
+  if (data.last_error !== undefined) record.lastError = data.last_error;
   return record;
 }
 
-/** The backend's rules for `workload` and `tenant`, checked here so a bad value fails before the request. */
+/** The API's rules for `workload` and `tenant`, checked here so a bad value fails before the request. */
 const MAX_ATTRIBUTE_LENGTH = 1024;
 const WORKLOAD_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 const TENANT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -384,6 +417,7 @@ function toRecord(raw: Record<string, unknown>): SandboxRecord {
   if (data.tenant !== undefined) record.tenant = data.tenant;
   if (data.image !== undefined) record.image = data.image;
   else if (data.base_image !== undefined) record.image = data.base_image;
+  if (data.image_version !== undefined) record.imageVersion = data.image_version;
   if (data.hostnames !== undefined) record.hostnames = data.hostnames;
   if (data.last_error !== undefined) record.lastError = parseSandboxFailure(data.last_error);
   if (data.vcpu !== undefined) record.vcpu = data.vcpu;
@@ -421,53 +455,12 @@ function toMintedToken(raw: Record<string, unknown>): MintedToken {
   return { token, expiresAt, hostname };
 }
 
-function errorFromResponse(
-  status: number,
-  text: string,
-  retryAfterMs: number | undefined,
-): ControlPlaneError {
-  try {
-    const parsed = z
-      .object({
-        error: z.object({
-          code: z.string(),
-          message: z.string(),
-          details: z.record(z.string(), z.unknown()).optional().catch(undefined),
-          status: z.string().optional().catch(undefined),
-        }),
-      })
-      .safeParse(JSON.parse(text));
-    if (parsed.success) {
-      const { error } = parsed.data;
-      return new ControlPlaneError(
-        status,
-        error.code,
-        error.message,
-        error.details,
-        error.status,
-        retryAfterMs,
-      );
-    }
-  } catch {
-    // not JSON or not the envelope
-  }
-  const message = text.trim() === "" ? `HTTP ${status}` : `HTTP ${status}: ${text.slice(0, 200)}`;
-  return new ControlPlaneError(
-    status,
-    `http_${status}`,
-    message,
-    { raw_body: text },
-    undefined,
-    retryAfterMs,
-  );
-}
-
 const ListPaging = z.object({ next_cursor: z.string().nullish() });
 
 function toPage<T>(body: Record<string, unknown>, items: T[]): ListResponse<T> {
   const parsed = ListPaging.safeParse(body);
   if (!parsed.success) {
-    throw new SandboxError("control plane list response has a malformed next_cursor", {
+    throw new BlacksmithError("control plane list response has a malformed next_cursor", {
       cause: parsed.error,
     });
   }
@@ -476,10 +469,24 @@ function toPage<T>(body: Record<string, unknown>, items: T[]): ListResponse<T> {
   return page;
 }
 
+const ListItems = z.array(z.record(z.string(), z.unknown()));
+
+function listItems(body: Record<string, unknown>, key: string): Record<string, unknown>[] {
+  const parsed = ListItems.safeParse(body[key]);
+  if (!parsed.success) {
+    throw new BlacksmithError(`control plane list response has no ${key}[]`, {
+      cause: parsed.error,
+    });
+  }
+  return parsed.data;
+}
+
 function asObject(value: unknown): Record<string, unknown> {
   const parsed = z.record(z.string(), z.unknown()).safeParse(value);
   if (!parsed.success) {
-    throw new SandboxError("control plane response is not a JSON object", { cause: parsed.error });
+    throw new BlacksmithError("control plane response is not a JSON object", {
+      cause: parsed.error,
+    });
   }
   return parsed.data;
 }

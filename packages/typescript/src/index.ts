@@ -1,22 +1,27 @@
 export { Blacksmith } from "./blacksmith.js";
 export type { BlacksmithOptions } from "./blacksmith.js";
 export {
-  ControlPlaneError,
+  ApiError,
+  BlacksmithError,
   ImageBuildError,
-  SandboxApiError,
   SandboxError,
-  SandboxTransportError,
+  TimeoutError,
+  TransportError,
   concurrencyLimit,
 } from "./errors.js";
-export type { ConcurrencyLimit, ErrorCode, ImageBuildFailure } from "./errors.js";
 export type {
-  ImageBuildState,
+  AgentErrorCode,
+  ApiErrorInit,
+  ConcurrencyLimit,
+  ControlPlaneErrorCode,
+  ErrorCode,
+  ImageBuildFailure,
+} from "./errors.js";
+export type {
   ImageRecipe,
   ImageRecord,
   ImageRun,
   ImageRunResult,
-  ImageVersion,
-  ImageWaitOptions,
   Images,
   ImageSnapshotCreateOptions,
   ImageSnapshotListOptions,
@@ -25,7 +30,6 @@ export type {
   Page,
   PagePromise,
   SandboxCreateOptions,
-  SandboxCreateSettings,
   SandboxListOptions,
   SandboxFailure,
   SandboxRecord,
@@ -33,8 +37,10 @@ export type {
   Snapshots,
 } from "./resources.js";
 export { SandboxNotRunningError } from "./sandbox.js";
-export type { Sandbox, SandboxOptions } from "./sandbox.js";
+export type { Sandbox } from "./sandbox.js";
 export type {
+  ExecOptions,
+  ImageRunOptions,
   ExecResult,
   FileContent,
   FileInfo,
@@ -50,6 +56,7 @@ export type {
   ProcessSpec,
   ProcessState,
   RequestOptions,
+  StartProcessOptions,
   StreamOutputOptions,
   StreamRequestOptions,
   WriteFileBody,

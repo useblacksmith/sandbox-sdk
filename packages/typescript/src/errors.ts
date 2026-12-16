@@ -1,7 +1,7 @@
 import * as z from "zod";
 
-/** The agent's error codes, as it sends them. */
-export type ErrorCode =
+/** Codes the sandbox's agent sends (`exec`, files, processes, ports). */
+export type AgentErrorCode =
   | "unauthorized"
   | "token_expired"
   | "forbidden"
@@ -16,17 +16,54 @@ export type ErrorCode =
   | "insufficient_storage"
   | "internal";
 
-interface ErrorBody {
-  code: ErrorCode;
-  message: string;
-  details?: Record<string, unknown>;
-}
+/** Codes the Blacksmith API sends (create, pause, resume, delete, snapshots, images). */
+export type ControlPlaneErrorCode =
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "invalid_argument"
+  | "invalid_state"
+  | "idempotency_key_reused"
+  | "unknown_image"
+  | "image_not_available_in_region"
+  | "payment_required"
+  | "concurrency_limit"
+  | "quota_exceeded"
+  | "rate_limited"
+  | "unavailable"
+  | "internal";
+
+/** Every code known to this SDK version. A newer server can send one that is not listed, so `code` also accepts any string. */
+export type ErrorCode = AgentErrorCode | ControlPlaneErrorCode | (string & {});
 
 /** Base class for every error thrown by this SDK. */
-export class SandboxError extends Error {
+export class BlacksmithError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = new.target.name;
+  }
+}
+
+/**
+ * A sandbox call failed in a way no other class names. Thrown as itself only when the Blacksmith
+ * API or the sandbox answered with a response this SDK version cannot read.
+ */
+export class SandboxError extends BlacksmithError {}
+
+/**
+ * A `timeoutMs` (the call's, or the client's) ran out before the call finished. The caller
+ * stopped waiting; what it waited on may still happen: a `pause`, `resume`, `create` or image
+ * build carries on, and a request that timed out may have reached the server.
+ */
+export class TimeoutError extends BlacksmithError {
+  /** The bound that ran out. */
+  readonly timeoutMs: number;
+
+  constructor(message: string, timeoutMs: number, options?: ErrorOptions) {
+    super(message, options);
+    // The name runtimes give their own timeouts, so a check on `name` covers both.
+    this.name = "TimeoutError";
+    this.timeoutMs = timeoutMs;
   }
 }
 
@@ -39,10 +76,12 @@ export type ImageBuildFailure =
   | { reason: "lost" }
   | { reason: "stopped" }
   /** The run succeeded, but turning it into a bootable image failed. */
-  | { reason: "build_failed"; version: number; error: string };
+  | { reason: "build_failed"; version: number; error: string }
+  /** Another publish took the version's number before this run's build was seen to end, so its outcome is unknown. */
+  | { reason: "replaced"; version: number };
 
 /** A machine image's build failed: its build script, or turning that run into a bootable image. */
-export class ImageBuildError extends SandboxError {
+export class ImageBuildError extends BlacksmithError {
   /** The run whose output is the build log. */
   readonly runId: string;
   readonly failure: ImageBuildFailure;
@@ -54,43 +93,79 @@ export class ImageBuildError extends SandboxError {
   }
 }
 
-/**
- * The agent answered with an error envelope. `code` is the only field to
- * branch on; `message` is human-readable and not stable.
- */
-export class SandboxApiError extends SandboxError {
-  readonly code: ErrorCode;
-  /** Passed through as the agent sent it, so its keys stay snake_case (e.g. `existing_spec`). */
-  readonly details: Record<string, unknown> | undefined;
-  readonly status: number;
-  readonly requestId: string | undefined;
+export interface ApiErrorInit {
+  source: "agent" | "control_plane";
+  status: number;
+  code: ErrorCode;
+  message: string;
+  details?: Record<string, unknown> | undefined;
+  requestId?: string | undefined;
+  sandboxState?: string | undefined;
+  retryAfterMs?: number | undefined;
+}
 
-  constructor(status: number, body: ErrorBody, requestId?: string) {
-    super(body.message);
-    this.code = body.code;
-    this.details = body.details;
-    this.status = status;
-    this.requestId = requestId;
+/**
+ * A server answered with an error: `{"error": {"code", "message", "details"}}`.
+ * `code` is the field to branch on; `message` is human-readable and not stable.
+ */
+export class ApiError extends BlacksmithError {
+  readonly code: ErrorCode;
+  readonly status: number;
+  /** Passed through as the server sent it, so its keys stay snake_case (e.g. `existing_spec`). */
+  readonly details: Record<string, unknown> | undefined;
+  /** Which server answered: the sandbox's agent or the Blacksmith API. For logs; the same `code` means the same thing from either. */
+  readonly source: "agent" | "control_plane";
+  /** The agent's request id, when it sent one. */
+  readonly requestId: string | undefined;
+  /** The sandbox's current state, sent with `invalid_state`, e.g. `running` or `deleted`. */
+  readonly sandboxState: string | undefined;
+  /** From the response's `Retry-After: <seconds>`: the Blacksmith API's 429s and the agent's 503s send one. */
+  readonly retryAfterMs: number | undefined;
+
+  constructor(init: ApiErrorInit) {
+    super(init.message);
+    this.code = init.code;
+    this.status = init.status;
+    this.details = init.details;
+    this.source = init.source;
+    this.requestId = init.requestId;
+    this.sandboxState = init.sandboxState;
+    this.retryAfterMs = init.retryAfterMs;
   }
 
-  static fromResponse(status: number, raw: string, requestId?: string): SandboxApiError {
+  /** A body without the envelope (a proxy's HTML, an empty 502) gets its code from the status. */
+  static fromResponse(
+    source: "agent" | "control_plane",
+    status: number,
+    raw: string,
+    headers?: Headers,
+  ): ApiError {
+    const retryAfter = headers?.get("Retry-After") ?? null;
+    const extra = {
+      requestId: headers?.get("x-request-id") ?? undefined,
+      retryAfterMs:
+        retryAfter !== null && /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : undefined,
+    };
     const envelope = parseEnvelope(raw);
-    if (envelope) return new SandboxApiError(status, envelope, requestId);
+    if (envelope) return new ApiError({ source, status, ...envelope, ...extra });
     const message = raw.trim() === "" ? `HTTP ${status}` : `HTTP ${status}: ${raw.slice(0, 200)}`;
-    return new SandboxApiError(
+    return new ApiError({
+      source,
       status,
-      { code: codeForStatus(status), message, details: { raw_body: raw } },
-      requestId,
-    );
+      code: codeForStatus(status),
+      message,
+      details: { raw_body: raw },
+      ...extra,
+    });
   }
 }
 
 /**
- * The request never produced an HTTP response: DNS failure, TLS EOF while the
- * router has no socket for the sandbox yet, ECONNRESET, timeout. Callers
- * should re-check the sandbox state on the control plane before retrying.
+ * The network failed one request before a full HTTP response arrived: DNS failure, TLS EOF while
+ * the router has no socket for the sandbox yet, ECONNRESET. The request may or may not have
+ * reached the server. Never a timeout: that is `TimeoutError`.
  */
-export class SandboxTransportError extends SandboxError {
+export class TransportError extends BlacksmithError {
   readonly method: string;
   readonly url: string;
   readonly attempts: number;
@@ -105,28 +180,35 @@ export class SandboxTransportError extends SandboxError {
   }
 }
 
-function parseEnvelope(raw: string): ErrorBody | undefined {
-  let parsed: unknown;
+const Envelope = z.object({
+  error: z.object({
+    code: z.string(),
+    message: z.string().catch(""),
+    details: z.record(z.string(), z.unknown()).optional().catch(undefined),
+    status: z.string().optional().catch(undefined),
+  }),
+});
+
+function parseEnvelope(
+  raw: string,
+): Pick<ApiErrorInit, "code" | "message" | "details" | "sandboxState"> | undefined {
+  let json: unknown;
   try {
-    parsed = JSON.parse(raw);
+    json = JSON.parse(raw);
   } catch {
     return undefined;
   }
-  if (typeof parsed !== "object" || parsed === null || !("error" in parsed)) return undefined;
-  const inner: unknown = parsed.error;
-  if (typeof inner !== "object" || inner === null) return undefined;
-  if (!("code" in inner) || typeof inner.code !== "string") return undefined;
-  const message = "message" in inner && typeof inner.message === "string" ? inner.message : "";
-  const details =
-    "details" in inner && typeof inner.details === "object" && inner.details !== null
-      ? (inner.details as Record<string, unknown>)
-      : undefined;
-  return { code: inner.code as ErrorCode, message, details };
+  const parsed = Envelope.safeParse(json);
+  if (!parsed.success) return undefined;
+  const { code, message, details, status } = parsed.data.error;
+  return { code, message, details, sandboxState: status };
 }
 
 function codeForStatus(status: number): ErrorCode {
   switch (status) {
     case 400:
+    case 413:
+    case 422:
       return "invalid_argument";
     case 401:
       return "unauthorized";
@@ -135,15 +217,15 @@ function codeForStatus(status: number): ErrorCode {
     case 404:
       return "not_found";
     case 408:
+    case 504:
       return "timeout";
     case 409:
       return "conflict";
+    case 429:
+      return "rate_limited";
     case 502:
-      return "unavailable";
     case 503:
       return "unavailable";
-    case 504:
-      return "timeout";
     case 507:
       return "insufficient_storage";
     default:
@@ -162,41 +244,13 @@ function describeCause(cause: unknown): string {
   return String(cause);
 }
 
-/** The control plane answered with `{"error": {"code", "message", "details", "status"}}`. */
-export class ControlPlaneError extends SandboxError {
-  readonly status: number;
-  readonly code: string;
-  readonly details: Record<string, unknown> | undefined;
-  /** The sandbox's current status, sent with `invalid_state`, e.g. `running` or `deleted`. */
-  readonly sandboxStatus: string | undefined;
-  /** From a 429's `Retry-After: <seconds>`. */
-  readonly retryAfterMs: number | undefined;
-
-  constructor(
-    status: number,
-    code: string,
-    message: string,
-    details?: Record<string, unknown>,
-    sandboxStatus?: string,
-    retryAfterMs?: number,
-  ) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    this.details = details;
-    this.sandboxStatus = sandboxStatus;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
-
 /**
  * `details` of a 429 `concurrency_limit`: one of the organization's sandbox limits is used up.
  *
- * - `scope: "sandbox_vcpus"`: vCPUs of the organization's sandboxes holding a VM in `region`.
- *   Paused sandboxes do not count. `requested` is the refused sandbox's vCPUs.
+ * - `scope: "sandbox_vcpus"`: vCPUs of the organization's sandboxes holding a VM, across all
+ *   regions. Paused sandboxes do not count. `requested` is the refused sandbox's vCPUs.
  * - `scope: "sandboxes"`: the organization's sandboxes across all regions, paused ones included,
- *   deleted and failed ones not. Snapshots do not count. `requested` is 1 and `region` is where
- *   the refused sandbox would have run.
+ *   deleted and failed ones not. Snapshots do not count. `requested` is 1.
  * - `scope: "org_vcpus"`: the organization's vCPU budget in `region`, shared with its CI runners.
  *   The control plane cannot see CI usage, so `limit` and `inUse` are null.
  *
@@ -209,7 +263,6 @@ export type ConcurrencyLimit =
       readonly limit: number;
       readonly inUse: number;
       readonly requested: number;
-      readonly region: string;
     }
   | {
       readonly scope: "org_vcpus";
@@ -225,7 +278,6 @@ const concurrencyLimitDetails = z.union([
     limit: z.number(),
     in_use: z.number(),
     requested: z.number(),
-    region: z.string(),
   }),
   z.object({
     scope: z.literal("org_vcpus"),
@@ -238,7 +290,7 @@ const concurrencyLimitDetails = z.union([
 
 /** `undefined` for any other error, and for a `concurrency_limit` whose details drifted from the contract above. */
 export function concurrencyLimit(error: unknown): ConcurrencyLimit | undefined {
-  if (!(error instanceof ControlPlaneError) || error.code !== "concurrency_limit") {
+  if (!(error instanceof ApiError) || error.code !== "concurrency_limit") {
     return undefined;
   }
   const parsed = concurrencyLimitDetails.safeParse(error.details);
@@ -249,11 +301,5 @@ export function concurrencyLimit(error: unknown): ConcurrencyLimit | undefined {
   if (d.scope === "org_vcpus") {
     return { scope: d.scope, limit: null, inUse: null, requested: d.requested, region: d.region };
   }
-  return {
-    scope: d.scope,
-    limit: d.limit,
-    inUse: d.in_use,
-    requested: d.requested,
-    region: d.region,
-  };
+  return { scope: d.scope, limit: d.limit, inUse: d.in_use, requested: d.requested };
 }

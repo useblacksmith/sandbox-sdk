@@ -1,28 +1,20 @@
-import { SandboxApiError, SandboxTransportError } from "../errors.js";
+import { ApiError, BlacksmithError, TimeoutError, TransportError } from "../errors.js";
 import { isSandboxGone } from "./errors.js";
 import { parseNdjson } from "./ndjson.js";
-import { TokenSource, type TokenProvider } from "./token.js";
+import { TokenSource, TokenWaitTimeoutError, type TokenProvider } from "./token.js";
 import { USER_AGENT } from "./user-agent.js";
 import {
-  decodeDisk,
-  decodeDiskList,
   decodeFileInfo,
   decodePortExposure,
   decodePortExposureList,
   decodeProcess,
   decodeProcessList,
-  toDiskAttachRequest,
   toOutputChunk,
   toProcessSpec,
 } from "./wire.js";
 import type {
-  ActivityOption,
-  AttachDiskResult,
-  Disk,
-  DiskAttachInput,
   ExecOptions,
   ExecResult,
-  ExposePortResult,
   FileContent,
   FileInfo,
   FileMetadata,
@@ -33,39 +25,52 @@ import type {
   Process,
   ProcessSpec,
   RequestOptions,
-  StartProcessResult,
   StreamOutputOptions,
   StreamRequestOptions,
   WriteFileBody,
   WriteFileOptions,
 } from "../types.js";
 
-export interface RetryOptions {
-  /** Total attempts for idempotent requests that fail at the transport level. */
-  maxAttempts?: number;
-  baseDelayMs?: number;
-  maxDelayMs?: number;
-}
-
 export interface SandboxClientOptions {
   /** Full agent base URL, e.g. `https://sbx-abc.sandboxes.example.com/v1`. */
-  baseUrl?: string;
-  /** Agent hostname; expands to `https://<hostname>/v1`. */
-  hostname?: string;
-  /** Fixed JWT. The client cannot recover from `token_expired` without a provider. */
-  token?: string;
+  baseUrl: string;
   /** Mints a fresh JWT; called at ~80% of the previous token's lifetime and after `token_expired`. */
-  tokenProvider?: TokenProvider;
+  tokenProvider: TokenProvider;
   fetch?: typeof globalThis.fetch;
   /**
    * Per-request timeout in ms; for streams it only covers time-to-headers and
    * for `exec` it is added on top of the process deadline. Default 30s.
    */
   timeoutMs?: number;
-  retry?: RetryOptions;
 }
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
+
+/** Extra headers for one request to the agent. */
+export interface AgentRequestOptions extends RequestOptions {
+  headers?: Record<string, string>;
+}
+
+export interface AgentRequest {
+  method: Method;
+  /** Under the agent base URL, e.g. `/processes`. */
+  path: string;
+  /** Sent as JSON. */
+  body?: unknown;
+  /** Safe to re-send after a transport failure. */
+  idempotent: boolean;
+}
+
+export interface AgentResponse {
+  status: number;
+  body: Uint8Array;
+}
+
+interface StartedProcess {
+  process: Process;
+  /** `false` when the agent answered 200: a process with this id and spec already existed. */
+  created: boolean;
+}
 
 interface Operation {
   method: Method;
@@ -81,7 +86,7 @@ interface Operation {
    * Bun extension Node ignores) so a quiet stream is only cut by `idleTimeoutMs`.
    */
   stream?: StreamRequestOptions;
-  options?: RequestOptions & ActivityOption;
+  options?: AgentRequestOptions;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -91,15 +96,12 @@ const EXEC_DEFAULT_TIMEOUT_SECONDS = 300;
 const PROCESS_MAX_TIMEOUT_SECONDS = 31_622_400;
 /** Bound on the `DELETE` that reclaims an exec process, independent of the call's deadline. */
 const EXEC_CLEANUP_TIMEOUT_MS = 5_000;
-/** The host may format and mount the disk before answering; the CLI allows the same. */
-const ATTACH_DISK_TIMEOUT_MS = 180_000;
 /** An output stream cut after being open this long was working: the cut is not a failed attempt. */
 const QUIET_STREAM_MS = 60_000;
-const DEFAULT_RETRY: Required<RetryOptions> = {
-  maxAttempts: 3,
-  baseDelayMs: 200,
-  maxDelayMs: 2_000,
-};
+/** Total attempts for an idempotent request that fails at the transport level. */
+const MAX_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 200;
+const RETRY_MAX_DELAY_MS = 2_000;
 
 export class SandboxClient {
   readonly baseUrl: string;
@@ -107,18 +109,12 @@ export class SandboxClient {
   private redialNext = false;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly timeoutMs: number;
-  private readonly retry: Required<RetryOptions>;
 
   constructor(options: SandboxClientOptions) {
-    this.baseUrl = resolveBaseUrl(options);
-    this.tokens = new TokenSource({ token: options.token, tokenProvider: options.tokenProvider });
+    this.baseUrl = resolveBaseUrl(options.baseUrl);
+    this.tokens = new TokenSource({ tokenProvider: options.tokenProvider });
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.retry = {
-      maxAttempts: options.retry?.maxAttempts ?? DEFAULT_RETRY.maxAttempts,
-      baseDelayMs: options.retry?.baseDelayMs ?? DEFAULT_RETRY.baseDelayMs,
-      maxDelayMs: options.retry?.maxDelayMs ?? DEFAULT_RETRY.maxDelayMs,
-    };
   }
 
   async health(options?: RequestOptions): Promise<void> {
@@ -137,7 +133,7 @@ export class SandboxClient {
    * `PUT /processes/{id}` folds into the first start), output is read with
    * `follow` and resumed from the last offsets, and the process is deleted once
    * the call has its answer. When the caller fixed `options.processId` and the
-   * call fails with a `SandboxTransportError`, the process is left in place, so
+   * call fails with a `TransportError`, the process is left in place, so
    * a replay under the same id finds it instead of starting the command again
    * (the agent reclaims it with the sandbox); such a replay reports
    * `durationMs` from the agent's timestamps. A generated id is never
@@ -146,7 +142,8 @@ export class SandboxClient {
    * omitted `timeoutSeconds`
    * means 300s, as for `/exec`. Unless `options.timeoutMs` is
    * set, the whole call is bounded by `timeoutSeconds` plus the client's
-   * `timeoutMs`; `timeoutSeconds: 0` leaves it unbounded. The deadline or the
+   * `timeoutMs`; `timeoutSeconds: 0` leaves it unbounded. With `options.timeoutMs`
+   * set, that alone bounds the call and each request in it. The deadline or the
    * caller's `signal` kills the process; that `DELETE` has its own short bound.
    */
   async exec(spec: ProcessSpec, options: ExecOptions = {}): Promise<ExecResult> {
@@ -157,21 +154,25 @@ export class SandboxClient {
       rest.timeoutMs ?? execTimeoutMs(timeoutSeconds, this.timeoutMs),
       rest.signal,
     );
-    const request: RequestOptions = { ...rest, signal: deadline.signal, timeoutMs: undefined };
+    // A `timeoutMs` passed to the call replaces the client's on each request too, and bounds
+    // a token request this call starts.
+    const request: RequestOptions = { ...rest, signal: deadline.signal };
     const called = Date.now();
     let cleanup = true;
     try {
-      let start: StartProcessResult;
+      let start: StartedProcess;
       try {
         start = await this.startProcess(id, { ...spec, timeoutSeconds }, request);
       } catch (error) {
         // Rejected outright (409: someone else's process), so nothing of ours is running.
-        if (error instanceof SandboxApiError) cleanup = false;
+        if (error instanceof ApiError && error.source === "agent") cleanup = false;
         throw error;
       }
       const output = await this.collectOutput(id, request);
       if (output.exit.state === "lost") {
-        throw new SandboxApiError(503, {
+        throw new ApiError({
+          source: "agent",
+          status: 503,
           code: "unavailable",
           message: "lost track of the process before it exited",
         });
@@ -187,20 +188,12 @@ export class SandboxClient {
       };
     } catch (error) {
       if (deadline.signal.aborted && !isAbort(error, rest.signal)) {
-        throw new SandboxTransportError(
-          "EXEC",
-          this.url(`/processes/${id}`),
-          1,
-          deadline.signal.reason,
-        );
+        throw new ExecDeadlineError(id, deadline.timeoutMs);
       }
       // The process may still be running: the connection dropped, or the host that
       // answered no longer runs the sandbox at all. A replay under the same id
       // attaches to it instead of starting it again.
-      if (
-        (error instanceof SandboxTransportError || isSandboxGone(error)) &&
-        processId !== undefined
-      ) {
+      if ((isNoResponse(error) || isSandboxGone(error)) && processId !== undefined) {
         cleanup = false;
       }
       throw error;
@@ -226,7 +219,7 @@ export class SandboxClient {
     id: string,
     spec: ProcessSpec,
     options?: RequestOptions,
-  ): Promise<StartProcessResult> {
+  ): Promise<StartedProcess> {
     const { response, body } = await this.send({
       method: "PUT",
       path: `/processes/${encodeURIComponent(id)}`,
@@ -238,7 +231,7 @@ export class SandboxClient {
     return { process: decodeProcess(body), created: response.status === 201 };
   }
 
-  getProcess(id: string, options?: RequestOptions & ActivityOption): Promise<Process> {
+  getProcess(id: string, options?: AgentRequestOptions): Promise<Process> {
     return this.json(decodeProcess, {
       method: "GET",
       path: `/processes/${encodeURIComponent(id)}`,
@@ -308,21 +301,21 @@ export class SandboxClient {
             from[chunk.type] = chunk.offset + chunk.data.byteLength;
           }
         }
-        throw new SandboxTransportError(
+        throw new TransportError(
           "GET",
           this.url(`/processes/${encodeURIComponent(id)}/output`),
           attempt,
           new Error("output stream ended before the exit event"),
         );
       } catch (error) {
-        if (!(error instanceof SandboxTransportError)) throw error;
+        if (!isNoResponse(error) || request.signal?.aborted) throw error;
         // Runtimes cut a response that stays silent (Node after 300s), and a command can be
         // silent for longer. A stream that stayed open was working, so its cut is resumed
         // without using up an attempt; the exec deadline bounds the call.
         const held = openedAt !== undefined && Date.now() - openedAt >= QUIET_STREAM_MS;
         if (held) attempt = 0;
-        else if (attempt >= this.retry.maxAttempts) throw error;
-        await sleep(backoffDelay(Math.max(attempt, 1), this.retry), request.signal);
+        else if (attempt >= MAX_ATTEMPTS) throw error;
+        await sleep(backoffDelay(Math.max(attempt, 1)), request.signal);
       }
     }
   }
@@ -330,11 +323,11 @@ export class SandboxClient {
   /**
    * Yields output chunks as the agent emits them. With `follow`, the stream
    * stays open until the `exit` chunk. A transport failure mid-stream throws
-   * `SandboxTransportError`; resume from the last seen offsets.
+   * `TransportError`; resume from the last seen offsets.
    */
   streamOutput(
     id: string,
-    options: StreamOutputOptions & ActivityOption = {},
+    options: StreamOutputOptions & AgentRequestOptions = {},
   ): AsyncGenerator<OutputChunk> {
     return this.followOutput(id, options, noop);
   }
@@ -342,7 +335,7 @@ export class SandboxClient {
   /** `onOpen` runs once the agent has answered and before the first chunk is read. */
   private async *followOutput(
     id: string,
-    options: StreamOutputOptions & ActivityOption,
+    options: StreamOutputOptions & AgentRequestOptions,
     onOpen: () => void,
   ): AsyncGenerator<OutputChunk> {
     const { stream, stdoutFrom, stderrFrom, follow, idleTimeoutMs, ...request } = options;
@@ -362,7 +355,7 @@ export class SandboxClient {
       }
     } catch (error) {
       if (isAbort(error, request.signal)) throw error;
-      throw new SandboxTransportError("GET", response.url, 1, error);
+      throw streamFailure(response.url, error);
     } finally {
       release();
     }
@@ -382,7 +375,7 @@ export class SandboxClient {
   /**
    * Like `readFile` but hands back the body stream; `timeoutMs` covers headers
    * only and `idleTimeoutMs` the gaps between body chunks. A transport failure
-   * mid-body surfaces as `SandboxTransportError`.
+   * mid-body surfaces as `TransportError`.
    */
   async readFileStream(path: string, options: StreamRequestOptions = {}): Promise<FileStream> {
     const { idleTimeoutMs, ...request } = options;
@@ -435,14 +428,13 @@ export class SandboxClient {
    * that the port is listening; the hostname answers 502 until it does. Traffic
    * on the hostname is unauthenticated: `rand` is the only secret.
    */
-  async exposePort(port: number, options?: RequestOptions): Promise<ExposePortResult> {
-    const { response, body } = await this.send({
+  async exposePort(port: number, options?: RequestOptions): Promise<PortExposure> {
+    return this.json(decodePortExposure, {
       method: "PUT",
       path: `/ports/${portSegment(port)}`,
       idempotent: true,
       options,
     });
-    return { exposure: decodePortExposure(body), created: response.status === 201 };
   }
 
   /** Exposed ports, ordered by port. */
@@ -469,33 +461,19 @@ export class SandboxClient {
   }
 
   /**
-   * Serves a sticky disk entity on a free drive slot of the running VM. Writes to
-   * it are discarded: nothing is ever committed. Idempotent per entity: the
-   * first call returns 201, later calls 200 with the same attachment. Not
-   * retried: while the first attempt still runs, a replay gets 409. The
-   * attachment lasts for the current VM only; a pause, resume or crash drops it,
-   * so callers re-attach after any resume. Defaults to a 180s timeout.
+   * Sends a request this client has no method for, with its token, retries and redial.
+   * `idempotent` says whether it may be re-sent after a transport failure.
    */
-  async attachDisk(input: DiskAttachInput, options?: RequestOptions): Promise<AttachDiskResult> {
+  async request(request: AgentRequest, options?: AgentRequestOptions): Promise<AgentResponse> {
     const { response, body } = await this.send({
-      method: "POST",
-      path: "/disks",
-      body: JSON.stringify(toDiskAttachRequest(input)),
-      contentType: "application/json",
-      idempotent: false,
-      options: { ...options, timeoutMs: options?.timeoutMs ?? ATTACH_DISK_TIMEOUT_MS },
-    });
-    return { disk: decodeDisk(body), created: response.status === 201 };
-  }
-
-  /** Disks attached to the current VM, detached ones included, ordered by slot. */
-  listDisks(options?: RequestOptions): Promise<Disk[]> {
-    return this.json(decodeDiskList, {
-      method: "GET",
-      path: "/disks",
-      idempotent: true,
+      method: request.method,
+      path: request.path,
+      body: request.body === undefined ? undefined : JSON.stringify(request.body),
+      contentType: request.body === undefined ? undefined : "application/json",
+      idempotent: request.idempotent,
       options,
     });
+    return { status: response.status, body };
   }
 
   /**
@@ -523,7 +501,7 @@ export class SandboxClient {
     const url = this.url(op.path, op.query);
     const signal = op.options?.signal;
     const timeoutMs = op.options?.timeoutMs ?? this.timeoutMs;
-    const maxAttempts = op.idempotent ? this.retry.maxAttempts : 1;
+    const maxAttempts = op.idempotent ? MAX_ATTEMPTS : 1;
     let refreshed = false;
     let replayed = false;
     let reconnected = this.redialNext;
@@ -531,7 +509,22 @@ export class SandboxClient {
 
     for (let attempt = 1; ; attempt++) {
       signal?.throwIfAborted();
-      const token = await this.tokens.get();
+      let token: string;
+      try {
+        token = await this.tokens.get({
+          signal,
+          timeoutMs,
+          // A short call must not cut the refresh other calls are waiting on.
+          refreshTimeoutMs: longerTimeout(timeoutMs, this.timeoutMs),
+        });
+      } catch (error) {
+        if (!(error instanceof TokenWaitTimeoutError)) throw error;
+        throw new TimeoutError(
+          `${op.method} ${url} failed after ${attempt} attempt(s): no token within ${timeoutMs}ms`,
+          timeoutMs,
+          { cause: error },
+        );
+      }
       const timeout = new RequestTimeout(timeoutMs, signal);
       let response: Response;
       try {
@@ -549,11 +542,13 @@ export class SandboxClient {
         timeout.clear();
         if (isAbort(error, signal)) throw error;
         if (attempt < maxAttempts) {
-          await sleep(backoffDelay(attempt, this.retry), signal);
+          await sleep(backoffDelay(attempt), signal);
           replayed = true;
           continue;
         }
-        throw new SandboxTransportError(op.method, url, attempt, error);
+        throw timeout.expired
+          ? requestTimedOut(op.method, url, attempt, timeoutMs, error)
+          : new TransportError(op.method, url, attempt, error);
       }
 
       if (response.ok && op.stream) {
@@ -567,20 +562,23 @@ export class SandboxClient {
       } catch (error) {
         if (isAbort(error, signal)) throw error;
         if (attempt < maxAttempts) {
-          await sleep(backoffDelay(attempt, this.retry), signal);
+          await sleep(backoffDelay(attempt), signal);
           replayed = true;
           continue;
         }
-        throw new SandboxTransportError(op.method, url, attempt, error);
+        throw timeout.expired
+          ? requestTimedOut(op.method, url, attempt, timeoutMs, error)
+          : new TransportError(op.method, url, attempt, error);
       } finally {
         timeout.clear();
       }
       if (response.ok) return { response, body, release: noop, idle: noIdleWatch };
 
-      const apiError = SandboxApiError.fromResponse(
+      const apiError = ApiError.fromResponse(
+        "agent",
         response.status,
         new TextDecoder().decode(body),
-        response.headers.get("x-request-id") ?? undefined,
+        response.headers,
       );
       const canReplay = !(op.body instanceof ReadableStream);
       // The old host rejects a relocated sandbox before dispatching the request:
@@ -598,7 +596,7 @@ export class SandboxClient {
       if (op.method === "DELETE" && replayed && apiError.code === "not_found") {
         return { response, body, release: noop, idle: noIdleWatch };
       }
-      if (apiError.code === "token_expired" && !refreshed && canReplay && this.tokens.refreshable) {
+      if (apiError.code === "token_expired" && !refreshed && canReplay) {
         this.tokens.invalidate(token);
         refreshed = true;
         continue;
@@ -616,7 +614,7 @@ export class SandboxClient {
   }
 }
 
-function isStaleHost(error: SandboxApiError): boolean {
+function isStaleHost(error: ApiError): boolean {
   if (error.code === "sandbox_paused") return true;
   return (
     error.status === 404 &&
@@ -625,18 +623,8 @@ function isStaleHost(error: SandboxApiError): boolean {
   );
 }
 
-function resolveBaseUrl(options: SandboxClientOptions): string {
-  if (options.baseUrl !== undefined && options.hostname !== undefined) {
-    throw new TypeError("pass either baseUrl or hostname, not both");
-  }
-  let url: URL;
-  if (options.baseUrl !== undefined) {
-    url = new URL(options.baseUrl);
-  } else if (options.hostname !== undefined) {
-    url = new URL(`https://${options.hostname}/v1`);
-  } else {
-    throw new TypeError("one of baseUrl or hostname is required");
-  }
+function resolveBaseUrl(baseUrl: string): string {
+  const url = new URL(baseUrl);
   const pathname = url.pathname.replace(/\/+$/, "");
   url.pathname = pathname === "" ? "/v1" : pathname;
   url.search = "";
@@ -651,7 +639,7 @@ function buildHeaders(op: Operation, token: string): Headers {
     "user-agent": USER_AGENT,
   });
   if (op.contentType !== undefined) headers.set("content-type", op.contentType);
-  if (op.options?.activity === "active") headers.set("X-Sandbox-Activity", "active");
+  for (const [name, value] of Object.entries(op.options?.headers ?? {})) headers.set(name, value);
   headers.set("x-request-id", crypto.randomUUID());
   return headers;
 }
@@ -679,6 +667,11 @@ function portSegment(port: number): string {
 function formatMode(mode: string | number | undefined): string | undefined {
   if (mode === undefined) return undefined;
   return typeof mode === "number" ? `0${mode.toString(8).padStart(3, "0")}` : mode;
+}
+
+/** The longer of two timeouts, where `0` is no timeout. */
+function longerTimeout(a: number, b: number): number {
+  return a <= 0 || b <= 0 ? 0 : Math.max(a, b);
 }
 
 function execTimeoutMs(timeoutSeconds: number, graceMs: number): number {
@@ -754,7 +747,7 @@ function watched(source: ReadableStream<Uint8Array>, idle: IdleWatch): ReadableS
 
 /**
  * Forwards `source`, calls `release` once it ends, errors or is cancelled, and
- * wraps non-abort read failures in `SandboxTransportError`.
+ * throws non-abort read failures as `TransportError`, or `TimeoutError` for an idle stream.
  */
 function transportBody(
   source: ReadableStream<Uint8Array>,
@@ -770,7 +763,7 @@ function transportBody(
       } catch (error) {
         release();
         if (isAbort(error, request.signal)) throw error;
-        throw new SandboxTransportError("GET", request.url, 1, error);
+        throw streamFailure(request.url, error);
       }
       if (next.done) {
         release();
@@ -786,8 +779,35 @@ function transportBody(
   });
 }
 
-function backoffDelay(attempt: number, retry: Required<RetryOptions>): number {
-  const exponential = Math.min(retry.maxDelayMs, retry.baseDelayMs * 2 ** (attempt - 1));
+/**
+ * A read of an open stream failed. The caller's `idleTimeoutMs` and a malformed event keep
+ * their own class; anything else is the network.
+ */
+function streamFailure(url: string, error: unknown): BlacksmithError {
+  return error instanceof BlacksmithError ? error : new TransportError("GET", url, 1, error);
+}
+
+function requestTimedOut(
+  method: string,
+  url: string,
+  attempts: number,
+  timeoutMs: number,
+  cause: unknown,
+): TimeoutError {
+  return new TimeoutError(
+    `${method} ${url} failed after ${attempts} attempt(s): request timed out after ${timeoutMs}ms`,
+    timeoutMs,
+    { cause },
+  );
+}
+
+/** The request got no full HTTP response: the network failed it, or its `timeoutMs` ran out. */
+export function isNoResponse(error: unknown): error is TransportError | TimeoutError {
+  return error instanceof TransportError || error instanceof TimeoutError;
+}
+
+function backoffDelay(attempt: number): number {
+  const exponential = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * 2 ** (attempt - 1));
   return Math.round(exponential * (0.5 + Math.random() * 0.5));
 }
 
@@ -819,16 +839,22 @@ class RequestTimeout implements IdleWatch {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private idleMs = 0;
   private readonly upstream: AbortSignal | undefined;
+  readonly timeoutMs: number;
+  /** Whether this timeout, and not the caller's signal or an idle stream, ended the request. */
+  expired = false;
 
   constructor(timeoutMs: number, upstream: AbortSignal | undefined) {
+    this.timeoutMs = timeoutMs;
     this.signal = this.controller.signal;
     this.upstream = upstream;
     upstream?.addEventListener("abort", this.onUpstreamAbort, { once: true });
     if (timeoutMs > 0) {
-      this.timer = setTimeout(
-        () => this.controller.abort(new TimeoutError(`request timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      );
+      this.timer = setTimeout(() => {
+        this.expired = true;
+        this.controller.abort(
+          new TimeoutError(`request timed out after ${timeoutMs}ms`, timeoutMs),
+        );
+      }, timeoutMs);
     }
   }
 
@@ -865,16 +891,16 @@ class RequestTimeout implements IdleWatch {
   };
 }
 
-class TimeoutError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "TimeoutError";
-  }
-}
-
 /** The caller's `idleTimeoutMs` elapsed; a deliberate bound, not a flaky link. */
 export class IdleTimeoutError extends TimeoutError {
   constructor(idleMs: number) {
-    super(`stream idle for ${idleMs}ms`);
+    super(`stream idle for ${idleMs}ms`, idleMs);
+  }
+}
+
+/** The whole `exec` ran out of time and its process was killed, so a replay would start it again. */
+export class ExecDeadlineError extends TimeoutError {
+  constructor(processId: string, timeoutMs: number) {
+    super(`exec ${processId} did not finish within ${timeoutMs}ms`, timeoutMs);
   }
 }

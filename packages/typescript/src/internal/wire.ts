@@ -1,9 +1,6 @@
 import * as z from "zod";
 import { SandboxError } from "../errors.js";
 import type {
-  Disk as WireDisk,
-  DiskAttachRequest,
-  DiskList,
   FileInfo as WireFileInfo,
   OutputEvent,
   PortExposure as WirePortExposure,
@@ -11,10 +8,8 @@ import type {
   Process as WireProcess,
   ProcessList,
   ProcessSpec as WireProcessSpec,
-} from "../generated/types.gen.js";
+} from "./wire-types.js";
 import type {
-  Disk,
-  DiskAttachInput,
   FileInfo,
   OutputChunk,
   PortExposure,
@@ -34,12 +29,6 @@ export function toProcessSpec(input: ProcessSpec): WireProcessSpec {
   return spec;
 }
 
-export function toDiskAttachRequest(input: DiskAttachInput): DiskAttachRequest {
-  const request: DiskAttachRequest = { entity_id: input.entityId, entity_jwt: input.entityJwt };
-  if (input.mountPath !== undefined) request.mount_path = input.mountPath;
-  return request;
-}
-
 const OUTPUT_EVENT_TYPES: ReadonlyArray<OutputEvent["type"]> = ["stdout", "stderr", "gap", "exit"];
 const OUTPUT_STREAMS: ReadonlyArray<"stdout" | "stderr"> = ["stdout", "stderr"];
 const PROCESS_STATES: ReadonlyArray<ProcessState> = ["running", "exited", "killed", "lost"];
@@ -51,7 +40,7 @@ const isNumber = (value: unknown): value is number => typeof value === "number";
 const isString = (value: unknown): value is string => typeof value === "string";
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
 
-/** Validates one decoded NDJSON line against the vendored `OutputEvent` shape. */
+/** Validates one decoded NDJSON line against the `OutputEvent` shape. */
 export function parseOutputEvent(value: unknown): OutputEvent {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new SandboxError(`malformed output event: ${JSON.stringify(value)}`);
@@ -154,23 +143,12 @@ const FileInfoBody = z.object({
   mod_time: Timestamp,
 }) satisfies z.ZodType<WireFileInfo>;
 
-const DiskBody = z.object({
-  slot: z.number().int(),
-  device: z.string(),
-  entity_id: z.number().int(),
-  capacity_gb: z.number().int(),
-  attached_at: Timestamp,
-  detached_at: Timestamp.optional(),
-  mount_path: z.string().optional(),
-}) satisfies z.ZodType<WireDisk>;
-
 const ProcessListBody = z.object({
   processes: z.array(ProcessBody),
 }) satisfies z.ZodType<ProcessList>;
 const PortExposureListBody = z.object({
   ports: z.array(PortExposureBody),
 }) satisfies z.ZodType<PortExposureList>;
-const DiskListBody = z.object({ disks: z.array(DiskBody) }) satisfies z.ZodType<DiskList>;
 
 function optionalDate(value: string | undefined): Date | undefined {
   return value === undefined ? undefined : new Date(value);
@@ -229,18 +207,6 @@ function fromFileInfo(wire: WireFileInfo): FileInfo {
   };
 }
 
-function fromDisk(wire: WireDisk): Disk {
-  return {
-    slot: wire.slot,
-    device: wire.device,
-    entityId: wire.entity_id,
-    capacityGb: wire.capacity_gb,
-    attachedAt: new Date(wire.attached_at),
-    detachedAt: optionalDate(wire.detached_at),
-    mountPath: wire.mount_path,
-  };
-}
-
 /** Parses an agent JSON body, so a body that departs from the vendored spec fails here. */
 function parseBody<T>(schema: z.ZodType<T>, what: string, body: Uint8Array): T {
   const json: unknown = JSON.parse(new TextDecoder().decode(body));
@@ -263,6 +229,3 @@ export const decodePortExposureList = (body: Uint8Array): PortExposure[] =>
   parseBody(PortExposureListBody, "port exposure list", body).ports.map(fromPortExposure);
 export const decodeFileInfo = (body: Uint8Array): FileInfo =>
   fromFileInfo(parseBody(FileInfoBody, "file info", body));
-export const decodeDisk = (body: Uint8Array): Disk => fromDisk(parseBody(DiskBody, "disk", body));
-export const decodeDiskList = (body: Uint8Array): Disk[] =>
-  parseBody(DiskListBody, "disk list", body).disks.map(fromDisk);

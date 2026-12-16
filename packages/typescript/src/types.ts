@@ -9,18 +9,12 @@ export interface ProcessSpec {
 
 export interface RequestOptions {
   signal?: AbortSignal;
-  /** Overrides the client's per-request timeout (ms). `0` disables it. */
   timeoutMs?: number;
-}
-
-/** Sent as `X-Sandbox-Activity: active` on a process status or output read. */
-export interface ActivityOption {
-  activity?: "active";
 }
 
 export interface StreamRequestOptions extends RequestOptions {
   /**
-   * Fails the stream with `SandboxTransportError` when a body read waits this
+   * Fails the stream with `TimeoutError` when a body read waits this
    * long (ms) for the next bytes; a slow consumer never counts as idle. Unset or
    * `0` leaves the stream open indefinitely (the runtime's own idle timeout is
    * disabled for streams).
@@ -37,38 +31,22 @@ export interface ExecOptions extends RequestOptions {
   processId?: string;
 }
 
+export interface ImageRunOptions extends RequestOptions {
+  /**
+   * Sent as `Idempotency-Key`; a repeat with the same key and recipe returns the run the first
+   * call started and starts nothing. Generate it before the first attempt and reuse it on every
+   * retry, so a run whose start was cancelled or timed out after the API accepted it does not
+   * run the script twice.
+   */
+  idempotencyKey?: string;
+}
+
 export interface StartProcessOptions extends RequestOptions {
   /**
    * Id of the process; defaults to a fresh `proc-<uuid>`. A caller that replays
    * `startProcess` itself passes the same id again so the command still starts once.
    */
   processId?: string;
-}
-
-export interface StartProcessResult {
-  process: Process;
-  /** `true` for 201 (started now), `false` for 200 (same spec already running). */
-  created: boolean;
-}
-
-export interface ExposePortResult {
-  exposure: PortExposure;
-  /** `true` for 201 (exposed now), `false` for 200 (already exposed; same `hostname`). */
-  created: boolean;
-}
-
-export interface DiskAttachInput {
-  entityId: number;
-  /** Storage-agent JWT scoped to `entityId`, minted by the control plane. */
-  entityJwt: string;
-  /** Formats a bare disk as ext4 and mounts it here in the guest; omitted, the disk stays a bare block device. */
-  mountPath?: string;
-}
-
-export interface AttachDiskResult {
-  disk: Disk;
-  /** `true` for 201 (attached now), `false` for 200 (the entity was already attached). */
-  created: boolean;
 }
 
 export interface StreamOutputOptions extends StreamRequestOptions {
@@ -134,7 +112,7 @@ export interface WriteFileOptions extends RequestOptions {
 /**
  * `running`: started and not yet exited. `exited`: finished (see `exitCode` / `signal`).
  * `killed`: terminated by the sandbox host (timeout or `killProcess`). `lost`: the host lost
- * track of the process and its status is unknown.
+ * track of the process and its state is unknown.
  */
 export type ProcessState = "running" | "exited" | "killed" | "lost";
 
@@ -197,19 +175,4 @@ export interface FileInfo {
   /** Octal permission bits, e.g. `"0644"`. */
   mode: string;
   lastModified: Date;
-}
-
-export interface Disk {
-  /** Drive slot serving the entity, 2..11. */
-  slot: number;
-  /** Block device inside the sandbox, `/dev/vdX`. */
-  device: string;
-  entityId: number;
-  /** Size the guest sees. */
-  capacityGb: number;
-  attachedAt: Date;
-  /** Set once the disk was detached. */
-  detachedAt?: Date;
-  /** Where the disk is mounted inside the sandbox, if it is. */
-  mountPath?: string;
 }

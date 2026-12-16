@@ -1,6 +1,7 @@
 import { SandboxError } from "./errors.js";
 import type { SandboxFailure, SandboxRecord } from "./resources.js";
 import type {
+  ExecOptions,
   ExecResult,
   FileContent,
   FileInfo,
@@ -10,6 +11,7 @@ import type {
   Process,
   ProcessSpec,
   RequestOptions,
+  StartProcessOptions,
   StreamOutputOptions,
   StreamRequestOptions,
   WriteFileBody,
@@ -35,20 +37,9 @@ export class SandboxNotRunningError extends SandboxError {
   }
 }
 
-export interface SandboxOptions {
-  /** How long `create`/`connect` wait for `GET /health` to succeed. Default 120s. */
-  readyTimeoutMs?: number;
-  /**
-   * Sends this sandbox's requests to the sandbox itself, in place of the `fetch` given to
-   * `Blacksmith`: for a proxy, tracing, custom TLS or a test. Requests to the Blacksmith
-   * API do not go through it.
-   */
-  fetch?: typeof globalThis.fetch;
-}
-
 /**
  * One sandbox: lifecycle calls go to the Blacksmith API, everything else to the sandbox
- * itself. A call to the sandbox that fails at the transport level re-checks the sandbox's
+ * itself. A call to the sandbox that gets no response re-checks the sandbox's
  * state: one that is not `running` raises `SandboxNotRunningError`; a running one gets the
  * call retried once.
  */
@@ -58,45 +49,61 @@ export interface Sandbox {
   readonly state: SandboxRecord["state"];
   readonly lastError: SandboxRecord["lastError"];
 
-  refresh(): Promise<SandboxRecord>;
+  refresh(requestOptions?: RequestOptions): Promise<SandboxRecord>;
   /**
-   * Resolves once the sandbox is `paused`, its boot disk kept. Throws `SandboxError` when it
-   * is not `paused` within `timeoutMs` (default 30s) or leaves the pause for another state.
+   * Resolves once the sandbox is `paused`, its boot disk kept. `timeoutMs` bounds the whole
+   * wait (default: the client's `timeoutMs`, 30s without one; `0` waits without a bound). Throws `TimeoutError` when the sandbox is
+   * not `paused` within it, and `SandboxError` when it leaves the pause for another state.
    * The last state read starts at `timeoutMs`, so the call settles up to one request after
-   * it, and a `paused` that read reports resolves the call.
+   * it, and a `paused` that read reports resolves the call. `signal` stops the wait; a pause
+   * already requested carries on.
    */
-  pause(timeoutMs?: number): Promise<SandboxRecord>;
+  pause(requestOptions?: RequestOptions): Promise<SandboxRecord>;
   /**
    * Resolves once the sandbox is `running` and answers `GET /health`, so the next call to it
-   * does not wait. Throws `SandboxNotRunningError` when it is not `running` within
-   * `timeoutMs` (default 30s), and `SandboxTransportError` when it is `running` but does not answer in time.
-   * The last state read starts at `timeoutMs`, as for `pause()`.
+   * does not wait. `timeoutMs` bounds the whole wait (default: the client's `timeoutMs`, 30s without one; `0` waits without a bound).
+   * Throws `TimeoutError` when the sandbox is not `running` and answering within it, and
+   * `SandboxNotRunningError` when it leaves the resume for another state.
+   * The last state read starts at `timeoutMs`, as for `pause()`. `signal` stops the wait; a
+   * resume already requested carries on.
    */
-  resume(timeoutMs?: number): Promise<SandboxRecord>;
-  delete(): Promise<SandboxRecord>;
+  resume(requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  /**
+   * Asks for the pause and resolves once the Blacksmith API accepts it, usually with the
+   * record still `pausing`. `pause()` is this plus the wait for `paused`.
+   */
+  requestPause(requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  /**
+   * Asks for the resume and resolves once the Blacksmith API accepts it, usually with the
+   * record still `resuming`. `resume()` is this plus the wait for a `running` sandbox that
+   * answers.
+   */
+  requestResume(requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  delete(requestOptions?: RequestOptions): Promise<SandboxRecord>;
   /**
    * Asks the sandbox whether it is healthy, without re-checking its state: the caller
    * decides what a failure means. The request itself is retried like any other call to
    * the sandbox, so some failures (a dropped connection, a `sandbox_paused` answer from
    * an old host) are retried before they are thrown.
    */
-  health(options?: RequestOptions): Promise<void>;
+  health(requestOptions?: RequestOptions): Promise<void>;
 
   /**
    * Replay-safe: the process id is fixed before the first attempt and the process
    * stays in place after a transport failure, so the replay finds it and the
-   * command runs once. The call's own deadline is final.
+   * command runs once. The call's own deadline is final. To retry a failed `exec`
+   * yourself without running the command twice, pass the same `processId` each time.
    */
-  exec(spec: ProcessSpec, options?: RequestOptions): Promise<ExecResult>;
+  exec(spec: ProcessSpec, options?: ExecOptions): Promise<ExecResult>;
   /**
    * Starts a long-lived process and returns it; `Process.id` is what `streamOutput`,
    * `getProcess` and `killProcess` take, and `listProcesses` finds it again. Replay-safe
    * like `exec`: the command starts once however often the request is retried.
    */
-  startProcess(spec: ProcessSpec, options?: RequestOptions): Promise<Process>;
-  getProcess(id: string, options?: RequestOptions): Promise<Process>;
-  listProcesses(options?: RequestOptions): Promise<Process[]>;
-  killProcess(id: string, options?: RequestOptions): Promise<void>;
+  startProcess(spec: ProcessSpec, options?: StartProcessOptions): Promise<Process>;
+  getProcess(id: string, requestOptions?: RequestOptions): Promise<Process>;
+  listProcesses(requestOptions?: RequestOptions): Promise<Process[]>;
+  killProcess(id: string, requestOptions?: RequestOptions): Promise<void>;
   /**
    * Yields output chunks as the process emits them. With `follow`, the stream stays open
    * until the `exit` chunk. A transport failure mid-stream re-checks the sandbox's state
@@ -107,11 +114,11 @@ export interface Sandbox {
     options?: StreamOutputOptions,
   ): AsyncGenerator<OutputChunk, void, undefined>;
 
-  exposePort(port: number, options?: RequestOptions): Promise<PortExposure>;
-  listPorts(options?: RequestOptions): Promise<PortExposure[]>;
-  unexposePort(port: number, options?: RequestOptions): Promise<void>;
+  exposePort(port: number, requestOptions?: RequestOptions): Promise<PortExposure>;
+  listPorts(requestOptions?: RequestOptions): Promise<PortExposure[]>;
+  unexposePort(port: number, requestOptions?: RequestOptions): Promise<void>;
 
-  readFile(path: string, options?: RequestOptions): Promise<FileContent>;
+  readFile(path: string, requestOptions?: RequestOptions): Promise<FileContent>;
   readFileStream(path: string, options?: StreamRequestOptions): Promise<FileStream>;
   /** A `ReadableStream` body is consumed by the first attempt, so it is never replayed. */
   writeFile(path: string, body: WriteFileBody, options?: WriteFileOptions): Promise<FileInfo>;

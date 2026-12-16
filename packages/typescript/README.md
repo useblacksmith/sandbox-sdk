@@ -99,7 +99,8 @@ await bs.sandboxes.list({ label: "session-42" });
 ```
 
 Records from `get`, `list` and `delete` return them as `labels`, an empty array
-when the sandbox has none. A record also has `vcpu`, `idleTimeoutSeconds`,
+when the sandbox has none. A record's `image` is a value `create` takes to boot the same image again, and
+`imageVersion` names the one version of it the sandbox booted. A record also has `vcpu`, `idleTimeoutSeconds`,
 `idleDeleteTimeoutSeconds`, `expiresAt`, `lastActivityAt` and `stateChangedAt`,
 each absent when the sandbox has no value for it.
 
@@ -157,14 +158,14 @@ pause/resume with the same hostname and disappear with the sandbox.
 
 ## Image snapshots
 
-`create` takes `image`: a catalog image reference or a sandbox image snapshot
-id (`snap-…`). A snapshot is a paused sandbox's boot disk, kept for a bounded
+`create` takes `image`: a catalog image name, a machine image (`bmi/<name>`)
+or a sandbox image snapshot id (`snap-…`). A snapshot is a paused sandbox's boot disk, kept for a bounded
 time (7 days by default) so new sandboxes can start from it. The source must be
 `paused`, and a sandbox created from a snapshot cannot itself be snapshotted.
 
 ```ts
 await sandbox.pause(); // resolves once the boot disk is kept
-const snapshot = await bs.snapshots.create({ sandbox: sandbox.id, ttlSeconds: 86_400 });
+const snapshot = await bs.snapshots.create({ sandboxId: sandbox.id, ttlSeconds: 86_400 });
 
 const child = await bs.sandboxes.create({ image: snapshot.id, workload: "ci-repro" });
 
@@ -186,27 +187,45 @@ A machine image is an Ubuntu base plus a build script, built once and booted by
 any number of sandboxes. `bs.images` works like `blacksmith image`: `run`
 starts a recipe's script in a fresh sandbox (creating the image the first
 time) and returns the run; `publish` makes a run that succeeded the image's
-next version without running the script again, and resolves once sandboxes can
-boot its `ref` (`bmi/<name>:<version>`).
+next version without running the script again, and resolves, once sandboxes can
+boot it, with what to pass as `image`.
 
 ```ts
 const run = await bs.images.run({
   name: "web-ci",
   base: "ubuntu-24.04",
-  architecture: "amd64",
+  arch: "amd64",
   buildScript: "sudo apt-get install -y jq\n",
   variables: { NODE_VERSION: "22" },
   secrets: { NPM_TOKEN: process.env.NPM_TOKEN! },
 });
 await run.wait(); // throws ImageBuildError unless the script exits 0
-const { ref } = await bs.images.publish(run.id);
+const image = await bs.images.publish(run.id);
 
-const sandbox = await bs.sandboxes.create({ image: ref, workload: "ci-repro" });
+const sandbox = await bs.sandboxes.create({ image, workload: "ci-repro" });
 ```
 
 `run.output()` yields the script's output as `sandbox.streamOutput` yields a
 process's, ending with its `exit` chunk. `publish` waits for the run itself,
 so `wait` and `output` are optional.
+
+These calls wait as long as the script or build takes. Pass `timeoutMs` to stop
+waiting sooner, e.g. `run.wait({ timeoutMs: 600_000 })`; the run carries on.
+
+To wait longer after a timeout or a network failure, make the same call again:
+
+- `run.wait`, `run.output` and `images.publish` pick up where the run or build
+  is. Publishing a run that is already published waits on the version that
+  publish created; it does not build another.
+- `images.run` starts another run unless it is passed an `idempotencyKey`.
+  Generate one before the first attempt and pass it on every retry; the retry
+  returns the run the first attempt started. The same key with a different
+  recipe throws an `ApiError` with code `idempotency_key_reused`.
+
+```ts
+const idempotencyKey = crypto.randomUUID();
+const run = await bs.images.run(recipe, { idempotencyKey, timeoutMs: 120_000 });
+```
 
 A run that does not exit 0, or a version that fails to build, throws
 `ImageBuildError` from `wait` and `publish`. Its `runId` names the run whose
@@ -223,13 +242,14 @@ try {
     case "lost": // the run's sandbox went away
     case "stopped":
     case "build_failed": // from publish: error.failure.version, error.failure.error
+    case "replaced": // from publish: another publish took error.failure.version, so this build's outcome is unknown
   }
 }
 ```
 
 `variables` and `secrets` reach only the build script; secret values are
-stored encrypted on the image and masked in its output. `get(nameOrId)`,
-`list()` and `delete(nameOrId)` read and delete images. The API key must have
+stored encrypted on the image and masked in its output. `get(idOrName)`,
+`list()` and `delete(idOrName)` read and delete images. The API key must have
 been created by a user, and machine images must be enabled for the org.
 
 ## How it works
@@ -261,33 +281,83 @@ which is capped at 30 mints per minute per sandbox and 600 per organization.
 Every `Sandbox` from the same `Blacksmith` instance shares one token
 per sandbox: `connect` reuses the last token minted (or returned by create) for
 that id until ~80% of its lifetime, and concurrent mints for one id share a
-request. A 429 makes that sandbox's mints fail with the same `ControlPlaneError`
+request. A 429 makes that sandbox's mints fail with the same `ApiError`
 until its `Retry-After` passes, without asking the Blacksmith API again. Nothing
 is retried for you.
 
+A shared token request carries the `timeoutMs` of the call that started it. A
+`connect` passes its own; any other call passes its own or the client's,
+whichever is longer, so a call with a short `timeoutMs` stops each wait for the
+token at that time without cutting the request for the others; a retry inside
+the call waits again. A call that joins a request
+fails when that request times out, even if it asked for longer: a `connect` with
+60s that joins one started by a `connect` with 5s can fail after 5s. Retry the
+call; a failed `connect` does not stop or delete the sandbox.
+
 ## Errors
 
-| Class                    | Meaning                                                                                                                                                                                                                                                                       |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SandboxApiError`        | The agent answered with an error envelope. Branch on `code` (`unauthorized`, `token_expired`, `forbidden`, `not_found`, `conflict`, `invalid_argument`, `timeout`, `unavailable`, `insufficient_storage`, `internal`); `status`, `details` and `requestId` are informational. |
-| `SandboxTransportError`  | No usable HTTP response: DNS failure, TLS EOF, `ECONNRESET`, request timeout. Carries `method`, `url`, `attempts` and the `cause`.                                                                                                             |
-| `SandboxNotRunningError` | A `Sandbox` call hit a transport error and the Blacksmith API says the sandbox is not `running` (`state` tells you what it is, e.g. `paused`).                                                                                                                                 |
-| `ControlPlaneError`      | The Blacksmith API answered with an error; branch on `status` and `code`. A 429 `concurrency_limit` means one of the organization's sandbox limits is used up; see [Limits](#limits). `retryAfterMs` says when to try again — the SDK does not retry it for you. |
+Every error the SDK throws extends `BlacksmithError`.
+
+| Class | Meaning |
+| --- | --- |
+| `ApiError` | A server answered with an error. Branch on `code`; see [Error codes](#error-codes). `status`, `details`, `requestId` and `source` (`agent` or `control_plane`) are informational. |
+| `TransportError` | The network failed one request before a full response arrived: DNS failure, TLS EOF, `ECONNRESET`, a stream cut mid-body. Never a timeout. Carries `method`, `url`, `attempts` and the `cause`. |
+| `TimeoutError` | A `timeoutMs` ran out: the call's, the client's, or a stream's `idleTimeoutMs`. Carries `timeoutMs`. Its `name` is `"TimeoutError"`, the name runtimes give their own timeouts. |
+| `ImageBuildError` | An image's build script, or the build of the image from it, failed. See [Machine images](#machine-images). |
+| `SandboxError` | A sandbox call failed in a way no class above names. Thrown as itself when the API or the sandbox sends a response this SDK version cannot read. |
+| `SandboxNotRunningError` | A `SandboxError`: the Blacksmith API says the sandbox is not `running` (`state` tells you what it is, e.g. `paused`). |
+
+What to do with the two that carry no answer from a server:
+
+- **`TransportError`**: the request may or may not have reached the server. Retry the same
+  call, with the same `processId` or `idempotencyKey` where the call takes one.
+- **`TimeoutError`**: you stopped waiting. A `pause`, `resume`, `create` or image build carries
+  on, and a request that timed out may have reached the server. Retry the same way if you want
+  to wait longer; `images.run` returns the same run only when passed an `idempotencyKey`.
+
+### Error codes
+
+`ApiError.code` means the same thing whichever server answered. A newer server
+can send a code this SDK version does not list, so treat an unknown one like
+its `status`.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| `unauthorized` | 401 | The API key is missing, wrong, or not an organization API key. |
+| `token_expired` | 401 | The sandbox token expired; the SDK mints a new one and retries once. |
+| `forbidden` | 403 | The key lacks the `sandbox` ability, or sandboxes are not enabled for the organization. |
+| `not_found` | 404 | No such sandbox, snapshot, image, file or process. |
+| `invalid_argument` | 400, 413, 422 | The request is malformed or too large; `details` names the fields. |
+| `unknown_image` | 422 | The image is not in the catalog. |
+| `idempotency_key_reused` | 422 | The same `Idempotency-Key` was sent with a different body. |
+| `invalid_state` | 409 | The sandbox is in the wrong state for pause, resume or connect; `sandboxState` says which. |
+| `conflict` | 409 | A process with that id exists with a different spec, or has already exited. |
+| `sandbox_paused`, `sandbox_failed` | 409 | The sandbox is paused or failed, so its agent refuses the call. |
+| `sandbox_deleted` | 410 | The sandbox was deleted. |
+| `image_not_available_in_region` | 409 | The image has no copy in the requested region yet. |
+| `payment_required` | 402 | The organization has an unpaid balance. |
+| `concurrency_limit` | 429 | An organization sandbox limit is used up; see [Limits](#limits). |
+| `quota_exceeded` | 429 | The organization's snapshot quota is used up. |
+| `rate_limited` | 429 | Too many requests to that route; `retryAfterMs` says when to try again. The SDK does not retry it for you. |
+| `timeout` | 408, 504 | The agent did not finish the call in time. |
+| `unavailable` | 502, 503 | No capacity, or the sandbox or a dependency could not be reached. `retryAfterMs` is set when the response carries `Retry-After`, as the agent's 503s do. `details.reason`, when present, is for logs: its values can change in any release, so branch on `code`. |
+| `insufficient_storage` | 507 | The sandbox's disk is full. |
+| `internal` | 500 | A server bug. |
 
 ### Limits
 
 A create or resume refused with a 429 `concurrency_limit` left nothing behind.
-`concurrencyLimit(err)` parses its `details` into `scope`, `limit`, `inUse`,
-`requested` and `region`, and returns `undefined` for any other error:
+`concurrencyLimit(err)` parses its `details` into `scope`, `limit`, `inUse`
+and `requested`, and returns `undefined` for any other error:
 
 | `scope`         | Counts                                                                     | Per region | Paused sandboxes count | `limit` / `inUse` | `requested`              |
 | --------------- | -------------------------------------------------------------------------- | ---------- | ---------------------- | ----------------- | ------------------------ |
-| `sandbox_vcpus` | vCPUs of the organization's sandboxes that hold a VM                       | yes        | no                     | numbers           | the sandbox's vCPUs      |
+| `sandbox_vcpus` | vCPUs of the organization's sandboxes that hold a VM                       | no         | no                     | numbers           | the sandbox's vCPUs      |
 | `sandboxes`     | the organization's sandboxes that are not deleted or failed; not snapshots | no         | yes                    | numbers           | 1                        |
 | `org_vcpus`     | the organization's vCPU budget, shared with its CI runners                 | yes        | no                     | `null`            | the sandbox's vCPUs      |
 
-`region` is always the region the refused sandbox would have run in. For
-`sandbox_vcpus`, pause or delete a sandbox in that region; for `sandboxes`,
+`org_vcpus` also carries `region`, the region whose budget is used up. For
+`sandbox_vcpus`, pause or delete a sandbox; for `sandboxes`,
 delete one (pausing does not free it); for `org_vcpus`, wait for CI jobs or
 sandboxes to finish.
 
@@ -325,33 +395,110 @@ total, retries included.
 
 `startProcess` works the same way: the SDK picks the id (`proc-<uuid>`) before
 the first attempt and returns it as `Process.id`, so its own retries start the
-command once. You do not choose process ids. A second `startProcess` call always
-starts a second process; keep the returned id, or find the process again with
-`listProcesses()`.
+command once. A second `startProcess` call starts a second process; keep the
+returned id, or find the process again with `listProcesses()`.
+
+To retry a call yourself without running the command twice, pass `processId`
+and reuse it on the retry. A `startProcess` with the id of a process that
+already exists returns that process when the spec is the same and fails with
+`conflict` when it differs. An `exec` that fails with `TransportError`
+under an id you chose leaves its process in place, so the retry attaches to it
+and returns its result; `durationMs` then covers the command from its start.
+An `exec` that fails with `TimeoutError` at its own deadline has stopped the
+process, so a retry after it runs the command again. When one of its requests
+timed out before that deadline, the process is left in place like after a
+`TransportError`; both are a `TimeoutError`, and a retry under the same id is
+safe after either.
+
+```ts
+const processId = `build-${commit}`;
+const run = () => sandbox.exec({ shell: "make build" }, { processId });
+const result = await run().catch((err) => {
+  if (err instanceof TransportError) return run();
+  throw err;
+});
+```
 
 `Sandbox` adds the "which side am I talking to" re-check on top: after a
-transport error it asks the API for the sandbox's state; if the sandbox is not `running` you get
+request that got no response (a `TransportError`, or a `TimeoutError` on one request) it asks the API for the sandbox's state; if the sandbox is not `running` you get
 `SandboxNotRunningError`, otherwise the call is retried once (and
 `streamOutput` resumes from the last delivered byte offsets; `exec` keeps its
 process id). `connect` on a `paused` sandbox returns without
 waiting for the agent; call `resume()` before using it. `pause()` resolves once
 the sandbox is `paused` and `resume()` once it is `running` and answers; each
-takes an optional `timeoutMs` and waits 30s by default. The last state read
+takes `{ timeoutMs, signal }`, where `timeoutMs` bounds the whole wait (the
+client's `timeoutMs` by default, 30s without one) and `signal` stops the wait without undoing the pause or resume already
+requested. The last state read
 starts at `timeoutMs`, so a call settles up to one request after it and returns
 the target state if that read reports it. `create`/`connect` on a
 `deleting`, `deleted` or `failed` sandbox throws `SandboxNotRunningError` right
 away instead of waiting for an agent that will never answer.
 
+`requestPause()` and `requestResume()` ask for the same change without the
+wait: each resolves once the API accepts it, usually with the record still
+`pausing` or `resuming`. Use them when something else will watch the state.
+
+## Retrying a create
+
+Cancelling a `create`, or letting it time out, stops the SDK waiting for the
+response. The API may already have accepted the request and started the sandbox,
+and without a response the SDK has no id to delete it with. A second `create`
+then leaves two sandboxes running, and only the second is known to the caller.
+
+- Generate an `idempotencyKey` before the first attempt and pass the same one on
+  every retry. The API returns the sandbox the first attempt made instead of a
+  new one.
+- Retry only if you still need the sandbox, and pass the retry the same `signal`.
+- Set `ttlSeconds` so a sandbox nobody holds does not keep running.
+
+```ts
+const idempotencyKey = crypto.randomUUID();
+const options = { image: "ubuntu24", workload: "ci-repro", idempotencyKey };
+
+let sandbox: Sandbox;
+try {
+  sandbox = await bs.sandboxes.create(options, { signal });
+} catch {
+  // Cancelled: the caller no longer wants the sandbox, so do not ask again.
+  signal.throwIfAborted();
+  // Same key and same body: at most one sandbox exists after both calls.
+  sandbox = await bs.sandboxes.create(options, { signal });
+}
+```
+
+A keyed create is never deleted by the SDK when it fails, because another caller
+may hold the sandbox. If you cancel a create and no longer need the sandbox,
+find it with `sandboxes.list()` and delete it.
+
 ## Timeouts
 
-`timeoutMs` (client option, overridable per call; default 30s) is a deadline on
-the whole request. `exec` bounds each of its requests by it and the whole call
-by the process's `timeoutSeconds` plus `timeoutMs` (pass `timeoutMs` to `exec`
-to replace that), and
-for `streamOutput` / `readFileStream` it only covers time-to-headers. Once a
+Every call takes `{ signal, timeoutMs }` as its last argument. `timeoutMs`
+(`0` disables it) is a deadline on the whole request; it defaults to the
+`timeoutMs` given to `new Blacksmith({ timeoutMs })`, or 30s without one (a
+client `timeoutMs` under 10s logs a warning). A `list`
+applies it, and the `signal`, to each page it requests. For `create`, `connect`,
+`pause` and `resume` it bounds the whole call, the wait for the sandbox
+included. A sandbox that `create` made but could not reach in time is deleted,
+unless the create passed an `idempotencyKey`; the call waits up to 5s more for
+that delete before it rejects. When the create request itself
+gets no response, the error says a sandbox may exist, since there is no id to
+delete; see [Retrying a create](#retrying-a-create). The image build calls
+(`images.run`, `images.publish`, `run.wait`, `run.output`) wait on a script or
+a build of any length, so their `timeoutMs` has no default: pass one to bound
+the whole call, which then throws a `TimeoutError` while the run or build
+carries on. Without one only their requests are bounded, each by the client's
+`timeoutMs`, and the request that boots the run's or build's sandbox by 120s or
+the client's `timeoutMs` if that is longer.
+A call to the sandbox applies
+its `timeoutMs` and `signal` to the requests it makes on the way too: a new
+token when the current one is due, and the read of the sandbox's state after a
+failed request. `exec` bounds each of its requests by the client's `timeoutMs`
+and the whole call by the process's `timeoutSeconds` plus that; pass `timeoutMs`
+to `exec` to bound the whole call by it, and each of its requests by it in
+place of the client's. For `streamOutput` / `readFileStream` `timeoutMs` only covers
+time-to-headers. Once a
 stream is open it stays open until the agent ends it or the caller's `signal`
-fires; pass `idleTimeoutMs` to fail the stream with `SandboxTransportError`
-(`cause.name === "TimeoutError"`) when a read waits that long for the next
+fires; pass `idleTimeoutMs` to fail the stream with `TimeoutError` when a read waits that long for the next
 bytes. The timer only runs while the SDK is waiting on the network, so a slow
 consumer is never counted as idle, and `Sandbox.streamOutput` does not resume a
 stream that hit it. Stream requests are sent with `timeout: false` in the fetch
@@ -363,16 +510,6 @@ caller on Node resumes the same way or passes a `fetch` without that timeout.
 
 ```ts
 for await (const chunk of sandbox.streamOutput("build", { follow: true, idleTimeoutMs: 600_000 })) {
-  // throws SandboxTransportError if the process prints nothing for 10 minutes
+  // throws TimeoutError if the process prints nothing for 10 minutes
 }
 ```
-
-## Internal entry
-
-`@useblacksmith/sandbox/internal` exports the layers `Blacksmith` is built
-from (`HttpControlPlaneClient`, `SandboxControlPlane`, `SandboxClient`,
-`TokenProvider`) and the `Sandbox` class itself, whose `Sandbox.create(cp, …)`
-and `Sandbox.connect(cp, …)` take a control plane. The main entry exports
-`Sandbox` as a type only: get one from `bs.sandboxes.create` or
-`bs.sandboxes.connect`. This entry is not covered by semver: pin an exact
-version if you import it.

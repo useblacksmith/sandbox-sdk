@@ -1,31 +1,23 @@
 import {
+  ExecDeadlineError,
   IdleTimeoutError,
+  isNoResponse,
   SandboxClient,
   newExecProcessId,
   newProcessId,
-  type RetryOptions,
+  type AgentRequest,
+  type AgentRequestOptions,
+  type AgentResponse,
 } from "./client.js";
 import { terminalFailureRecord } from "./control-plane.js";
 import type { CreatedSandboxRecord, SandboxControlPlane } from "./control-plane.js";
-import {
-  ControlPlaneError,
-  SandboxApiError,
-  SandboxError,
-  SandboxTransportError,
-} from "../errors.js";
+import { ApiError, SandboxError, TimeoutError, TransportError } from "../errors.js";
 import type { SandboxCreateOptions, SandboxRecord } from "../resources.js";
-import {
-  SandboxNotRunningError,
-  type Sandbox as PublicSandbox,
-  type SandboxOptions,
-} from "../sandbox.js";
+import { SandboxNotRunningError, type Sandbox as PublicSandbox } from "../sandbox.js";
 import { isSandboxGone } from "./errors.js";
 import { sandboxTokens, type SandboxTokens, type SharedToken } from "./token-cache.js";
 import type { TokenProvider } from "./token.js";
 import type {
-  ActivityOption,
-  Disk,
-  DiskAttachInput,
   ExecOptions,
   ExecResult,
   FileContent,
@@ -44,7 +36,7 @@ import type {
 } from "../types.js";
 
 /** A failure that warrants asking the control plane what the sandbox is doing. */
-type RecheckCause = SandboxTransportError | SandboxApiError;
+type RecheckCause = TransportError | TimeoutError | ApiError;
 
 /** One wait inside an agent call for a pause → resume cycle the control plane reported. */
 export interface PauseResumeWait {
@@ -55,32 +47,37 @@ export interface PauseResumeWait {
   state: string;
   /**
    * `running`: the call replays; `not_running`: the cycle settled in `paused` or a terminal
-   * state; `timeout`: it outlived `pauseResumeTimeoutMs`; `aborted`: the caller's signal fired;
+   * state; `timeout`: it outlived the 30s the wait is given; `aborted`: the caller's signal fired;
    * `failed`: a control-plane poll failed, so how the cycle went is unknown.
    */
   outcome: "running" | "not_running" | "timeout" | "aborted" | "failed";
   waitedMs: number;
 }
 
-export interface SandboxAttachOptions extends SandboxOptions {
-  /** Maps the minted hostname to the agent base URL. Default `https://<hostname>/v1`. */
-  agentBaseUrl?: (hostname: string) => string;
-  /** Retry tuning for this sandbox's requests to the sandbox itself. */
-  retry?: RetryOptions;
+export interface SandboxAttachOptions {
+  /** Sends this sandbox's requests to the sandbox itself. Default: the runtime's fetch. */
+  fetch?: typeof globalThis.fetch;
   /**
-   * How long an agent call that finds the sandbox mid pause → resume cycle (`pausing`,
-   * `resuming`, `starting`) waits for `running` and a healthy agent before failing with
-   * `SandboxNotRunningError`. A cycle that settles in `paused` fails at once: only `resume()`
-   * brings it back. Default 30s, the cycle SLO: production pauses settle in p99 14s and
-   * resumes report running in p99 6.4s (2026-10).
+   * Per-request timeout (ms) for this sandbox's requests to the sandbox itself, and the
+   * default bound on a whole `create`, `connect`, `pause` or `resume`. Default 30s.
    */
-  pauseResumeTimeoutMs?: number;
+  timeoutMs?: number;
   /** Called once per pause → resume wait with how it ended, so the caller can chart the cycle SLO. */
   onPauseResumeWait?: (wait: PauseResumeWait) => void;
 }
 
-const DEFAULT_READY_TIMEOUT_MS = 120_000;
-const DEFAULT_PAUSE_RESUME_TIMEOUT_MS = 30_000;
+/**
+ * How long an agent call that finds the sandbox mid pause → resume cycle (`pausing`,
+ * `resuming`, `starting`) waits for `running` and a healthy agent before failing with
+ * `TimeoutError`. A cycle that settles in `paused` fails at once: only `resume()`
+ * brings it back. The cycle SLO: production pauses settle in p99 14s and resumes report
+ * running in p99 6.4s (2026-10).
+ */
+const PAUSE_RESUME_TIMEOUT_MS = 30_000;
+const DEFAULT_LIFECYCLE_TIMEOUT_MS = 30_000;
+// A failed create waits for its delete, so the caller hears back at most this long after its deadline.
+const CLEANUP_TIMEOUT_MS = 5_000;
+const TIMER_EARLY_MS = 5;
 /** A pause or resume settles in seconds, so a longer poll gap would dominate what the caller waits. */
 const SETTLE_POLL_MAX_MS = 1_000;
 /**
@@ -111,7 +108,7 @@ export class Sandbox implements PublicSandbox {
   readonly #client: SandboxClient;
   readonly #cp: SandboxControlPlane;
   #record: SandboxRecord;
-  readonly #pauseResumeTimeoutMs: number;
+  readonly #lifecycleTimeoutMs: number;
   readonly #onPauseResumeWait: ((wait: PauseResumeWait) => void) | undefined;
 
   private constructor(
@@ -124,7 +121,7 @@ export class Sandbox implements PublicSandbox {
     this.id = record.id;
     this.#record = record;
     this.#client = client;
-    this.#pauseResumeTimeoutMs = options.pauseResumeTimeoutMs ?? DEFAULT_PAUSE_RESUME_TIMEOUT_MS;
+    this.#lifecycleTimeoutMs = options.timeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS;
     this.#onPauseResumeWait = options.onPauseResumeWait;
   }
 
@@ -132,13 +129,32 @@ export class Sandbox implements PublicSandbox {
     cp: SandboxControlPlane,
     createOptions: SandboxCreateOptions,
     options: SandboxAttachOptions = {},
+    requestOptions: RequestOptions = {},
   ): Promise<Sandbox> {
+    const wait = lifecycleWait(options, requestOptions);
     let record: CreatedSandboxRecord;
     try {
-      record = await cp.create(createOptions);
+      record = await cp.create(createOptions, { signal: wait.signal, timeoutMs: wait.timeoutMs });
     } catch (error) {
       const failed = terminalFailureRecord(error);
       if (failed) throw new SandboxNotRunningError(failed, { cause: error });
+      // The request may have reached the API, and without a record there is no id to delete.
+      const maybeCreated =
+        "no response to the create request, so a sandbox may have been created: " +
+        "look for it with sandboxes.list()";
+      if (error instanceof TimeoutError) {
+        throw new TimeoutError(`${maybeCreated} (${error.message})`, error.timeoutMs, {
+          cause: error.cause,
+        });
+      }
+      if (error instanceof TransportError) {
+        throw new TransportError(
+          error.method,
+          error.url,
+          error.attempts,
+          new Error(maybeCreated, { cause: error.cause }),
+        );
+      }
       throw error;
     }
     if (
@@ -148,11 +164,12 @@ export class Sandbox implements PublicSandbox {
       // A fresh allocation without the policy would never be deleted. A keyed create may return
       // a sandbox another caller already holds, so delete it only when the record is known new.
       const fresh = createOptions.idempotencyKey === undefined || record.replayed === false;
-      if (fresh) await cp.delete(record.id).catch(() => undefined);
+      if (fresh)
+        await cp.delete(record.id, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => undefined);
       throw new SandboxError("control plane did not accept idle deletion policy");
     }
     try {
-      return await Sandbox.#attach(cp, record, options);
+      return await Sandbox.#attach(cp, record, options, wait);
     } catch (error) {
       // The caller never gets a handle, so a freshly allocated VM would leak. A keyed create
       // may have replayed a record another caller already holds, so leave it alone.
@@ -160,7 +177,7 @@ export class Sandbox implements PublicSandbox {
         createOptions.idempotencyKey === undefined &&
         !(error instanceof SandboxNotRunningError && error.state === "failed")
       ) {
-        await cp.delete(record.id).catch(() => undefined);
+        await cp.delete(record.id, { timeoutMs: CLEANUP_TIMEOUT_MS }).catch(() => undefined);
       }
       throw error;
     }
@@ -170,53 +187,80 @@ export class Sandbox implements PublicSandbox {
     cp: SandboxControlPlane,
     id: string,
     options: SandboxAttachOptions = {},
+    requestOptions: RequestOptions = {},
   ): Promise<Sandbox> {
-    return Sandbox.#attach(cp, await cp.get(id), options);
+    const wait = lifecycleWait(options, requestOptions);
+    const record = await cp.get(id, { signal: wait.signal, timeoutMs: wait.timeoutMs });
+    return Sandbox.#attach(cp, record, options, wait);
   }
 
   static async #attach(
     cp: SandboxControlPlane,
     record: CreatedSandboxRecord,
     options: SandboxAttachOptions,
+    wait: LifecycleWait,
   ): Promise<Sandbox> {
     // The control plane still mints tokens for a `deleting` record whose VM is already gone.
     if (isTerminal(record.state)) throw new SandboxNotRunningError(record);
     const tokens = sandboxTokens(cp);
     let attached: SharedToken;
+    // Handles share one mint per sandbox, so it gets this call's remaining time but not its
+    // signal, and the race below is what stops this call.
+    const timeout = new AbortController();
+    const timer = abortAt(timeout, wait.cutoff);
+    const mintSignal = wait.signal
+      ? AbortSignal.any([wait.signal, timeout.signal])
+      : timeout.signal;
     try {
       attached = record.token
         ? tokens.remember(record.id, record.token)
-        : await tokens.reuse(record.id);
+        : await raceAbort(
+            tokens.reuse(record.id, undefined, { timeoutMs: remainingMs(wait.cutoff) }),
+            mintSignal,
+          );
     } catch (error) {
+      if (wait.signal?.aborted) throw wait.signal.reason;
+      if (timeout.signal.aborted || cutAt(wait.cutoff, error)) {
+        throw new TimeoutError(
+          `no token for sandbox ${record.id} within ${wait.timeoutMs}ms`,
+          wait.timeoutMs,
+          { cause: error },
+        );
+      }
       const failed = terminalFailureRecord(error);
       if (failed) {
         if (failed.id !== record.id) throw error;
         throw new SandboxNotRunningError(failed, { cause: error });
       }
       if (
-        error instanceof ControlPlaneError &&
+        error instanceof ApiError &&
+        error.source === "control_plane" &&
         error.status === 409 &&
         error.code === "invalid_state" &&
-        error.sandboxStatus === "failed"
+        error.sandboxState === "failed"
       ) {
-        const refreshed = await cp.get(record.id).catch(() => undefined);
+        const refreshed = await cp
+          .get(record.id, { signal: wait.signal, timeoutMs: remainingMs(wait.cutoff) })
+          .catch(() => undefined);
+        wait.signal?.throwIfAborted();
         if (refreshed && isTerminal(refreshed.state)) {
           throw new SandboxNotRunningError(refreshed, { cause: error });
         }
       }
       throw error;
+    } finally {
+      clearTimeout(timer);
     }
-    const toBaseUrl = options.agentBaseUrl ?? ((hostname: string) => `https://${hostname}/v1`);
     const client = new SandboxClient({
       fetch: options.fetch,
-      retry: options.retry,
-      baseUrl: toBaseUrl(attached.token.hostname),
+      timeoutMs: options.timeoutMs,
+      baseUrl: `https://${attached.token.hostname}/v1`,
       tokenProvider: sharedTokenProvider(tokens, record.id, attached),
     });
     const sandbox = new Sandbox(cp, withoutToken(record), client, options);
     // A pausing or paused VM is unreachable until `resume()`, so there is no agent to wait for.
     if (!isPaused(record.state)) {
-      await sandbox.#waitUntilReady(options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
+      await sandbox.#waitReachable(wait);
     }
     return sandbox;
   }
@@ -229,64 +273,91 @@ export class Sandbox implements PublicSandbox {
     return this.#record.lastError;
   }
 
-  async refresh(): Promise<SandboxRecord> {
-    this.#record = await this.#cp.get(this.id);
+  async refresh(options?: RequestOptions): Promise<SandboxRecord> {
+    this.#record = await this.#cp.get(this.id, options);
     return this.#record;
   }
 
-  async pause(timeoutMs = DEFAULT_PAUSE_RESUME_TIMEOUT_MS): Promise<SandboxRecord> {
-    const cutoff = Date.now() + timeoutMs;
-    await this.requestPause();
-    await this.#settle("paused", ["pausing"], cutoff, timeoutMs);
+  async pause(options: RequestOptions = {}): Promise<SandboxRecord> {
+    const { signal, timeoutMs = this.#lifecycleTimeoutMs } = options;
+    const cutoff = cutoffAfter(timeoutMs);
+    try {
+      await this.requestPause({ signal, timeoutMs });
+    } catch (error) {
+      if (!cutAt(cutoff, error)) throw error;
+      throw this.#unsettled("paused", timeoutMs, error);
+    }
+    await this.#settle("paused", ["pausing"], cutoff, timeoutMs, signal);
     return this.#record;
   }
 
-  async resume(timeoutMs = DEFAULT_PAUSE_RESUME_TIMEOUT_MS): Promise<SandboxRecord> {
-    const cutoff = Date.now() + timeoutMs;
-    await this.requestResume();
-    await this.#settle("running", ["resuming", "starting"], cutoff, timeoutMs);
+  async resume(options: RequestOptions = {}): Promise<SandboxRecord> {
+    const { signal, timeoutMs = this.#lifecycleTimeoutMs } = options;
+    const cutoff = cutoffAfter(timeoutMs);
+    try {
+      await this.requestResume({ signal, timeoutMs });
+    } catch (error) {
+      if (!cutAt(cutoff, error)) throw error;
+      throw this.#unsettled("running", timeoutMs, error);
+    }
+    await this.#settle("running", ["resuming", "starting"], cutoff, timeoutMs, signal);
     // The resume lands on another host as often as not; pooled connections point at the old one.
     this.#client.redial();
-    // The same allowance #settle gives its last state read, so a stalled health check or state
-    // read cannot hold the call past it.
-    const timeout = new AbortController();
-    const timer = setTimeout(
-      () => timeout.abort(),
-      Math.max(0, cutoff + READY_POLL_BASE_MS - Date.now()),
-    );
-    try {
-      await this.#raceAbort(
-        this.#waitUntilReady(timeoutMs, timeout.signal, cutoff),
-        timeout.signal,
-      );
-    } catch (error) {
-      if (!timeout.signal.aborted) throw error;
-      throw new SandboxTransportError(
-        "GET",
-        `${this.#client.baseUrl}/health`,
-        1,
-        new Error(
-          `sandbox ${this.id} (${this.#record.state}) not reachable within ${timeoutMs}ms`,
-          { cause: error },
-        ),
-      );
-    } finally {
-      clearTimeout(timer);
-    }
+    await this.#waitReachable({ signal, timeoutMs, cutoff });
     if (this.#record.state !== "running") throw new SandboxNotRunningError(this.#record);
     return this.#record;
   }
 
-  /** Resolves when the control plane accepts the pause, with the record still `pausing`. */
-  async requestPause(): Promise<SandboxRecord> {
-    this.#record = await this.#cp.pause(this.id);
+  /** Waits for the agent to answer, giving up at `cutoff` even when a request stalls. */
+  async #waitReachable({ signal, timeoutMs, cutoff }: LifecycleWait): Promise<void> {
+    // The same allowance #settle gives its last state read, so a stalled health check or state
+    // read cannot hold the call past it.
+    const timeout = new AbortController();
+    const timer = abortAt(timeout, cutoff + READY_POLL_BASE_MS);
+    const waitSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+    try {
+      await raceAbort(this.#waitUntilReady(timeoutMs, waitSignal, cutoff), waitSignal);
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      if (!timeout.signal.aborted) throw error;
+      throw this.#unreachable(timeoutMs, error);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #unreachable(timeoutMs: number, cause: unknown): TimeoutError {
+    return new TimeoutError(
+      `sandbox ${this.id} (${this.#record.state}) not reachable within ${timeoutMs}ms`,
+      timeoutMs,
+      { cause },
+    );
+  }
+
+  /** The sandbox left the transition to `target` for a state that will not reach it. */
+  #leftTransition(target: SandboxRecord["state"]): SandboxError {
+    const message = `sandbox ${this.id} is ${this.#record.state}, not ${target}: it left the transition`;
+    return target === "running"
+      ? new SandboxNotRunningError(this.#record, { cause: new SandboxError(message) })
+      : new SandboxError(message);
+  }
+
+  #unsettled(target: SandboxRecord["state"], timeoutMs: number, cause?: unknown): TimeoutError {
+    return new TimeoutError(
+      `sandbox ${this.id} is ${this.#record.state}, not ${target}: not settled within ${timeoutMs}ms`,
+      timeoutMs,
+      { cause },
+    );
+  }
+
+  async requestPause(options?: RequestOptions): Promise<SandboxRecord> {
+    this.#record = await this.#cp.pause(this.id, options);
     return this.#record;
   }
 
-  /** Resolves when the control plane accepts the resume, with the record still `resuming`. */
-  async requestResume(): Promise<SandboxRecord> {
+  async requestResume(options?: RequestOptions): Promise<SandboxRecord> {
     try {
-      this.#record = await this.#cp.resume(this.id);
+      this.#record = await this.#cp.resume(this.id, options);
       return this.#record;
     } catch (error) {
       const failed = terminalFailureRecord(error);
@@ -307,29 +378,24 @@ export class Sandbox implements PublicSandbox {
     passing: readonly SandboxRecord["state"][],
     deadline: number,
     timeoutMs: number,
+    signal: AbortSignal | undefined,
   ): Promise<void> {
-    const unsettled = (reason: string) => {
-      const message = `sandbox ${this.id} is ${this.#record.state}, not ${target}: ${reason}`;
-      return target === "running"
-        ? new SandboxNotRunningError(this.#record, { cause: new SandboxError(message) })
-        : new SandboxError(message);
-    };
+    const unsettled = () => this.#unsettled(target, timeoutMs);
     const timeout = new AbortController();
-    const timer = setTimeout(
-      () => timeout.abort(),
-      Math.max(0, deadline - Date.now()) + READY_POLL_BASE_MS,
-    );
+    const timer = abortAt(timeout, Math.max(deadline, Date.now()) + READY_POLL_BASE_MS);
+    const waitSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
     try {
       for (let attempt = 0; this.#record.state !== target; attempt++) {
-        if (!passing.includes(this.#record.state)) throw unsettled("it left the transition");
+        if (!passing.includes(this.#record.state)) throw this.#leftTransition(target);
         const left = deadline - Date.now();
-        if (left <= 0) throw unsettled(`not settled within ${timeoutMs}ms`);
+        if (left <= 0) throw unsettled();
         const delay = Math.min(left, SETTLE_POLL_MAX_MS, READY_POLL_BASE_MS * 2 ** attempt);
         try {
-          await sleep(delay, timeout.signal);
-          await this.#readRecord(timeout.signal);
+          await sleep(delay, waitSignal);
+          await this.#readRecord(waitSignal, 0);
         } catch (error) {
-          if (timeout.signal.aborted) throw unsettled(`not settled within ${timeoutMs}ms`);
+          if (signal?.aborted) throw signal.reason;
+          if (timeout.signal.aborted) throw unsettled();
           throw error;
         }
       }
@@ -338,8 +404,8 @@ export class Sandbox implements PublicSandbox {
     }
   }
 
-  async delete(): Promise<SandboxRecord> {
-    this.#record = await this.#cp.delete(this.id);
+  async delete(options?: RequestOptions): Promise<SandboxRecord> {
+    this.#record = await this.#cp.delete(this.id, options);
     return this.#record;
   }
 
@@ -355,9 +421,17 @@ export class Sandbox implements PublicSandbox {
 
   exec(spec: ProcessSpec, options: ExecOptions = {}): Promise<ExecResult> {
     const processId = options.processId ?? newExecProcessId();
+    const cutoff = options.timeoutMs ? Date.now() + options.timeoutMs : undefined;
     return this.#withRecheck(() => this.#client.exec(spec, { ...options, processId }), {
-      replay: (error) => !(error instanceof SandboxTransportError) || error.method !== "EXEC",
+      replay: (error) => !(error instanceof ExecDeadlineError),
       signal: options.signal,
+      // `timeoutMs` bounds the whole exec, so the state read gets what is left of it, and the
+      // client's timeout once none is.
+      timeoutMs: () => {
+        if (cutoff === undefined) return options.timeoutMs;
+        const left = cutoff - Date.now();
+        return left > 0 ? left : undefined;
+      },
     });
   }
 
@@ -365,67 +439,68 @@ export class Sandbox implements PublicSandbox {
     const { processId = newProcessId(), ...request } = options;
     const { process } = await this.#withRecheck(
       () => this.#client.startProcess(processId, spec, request),
-      { signal: options.signal },
+      { signal: options.signal, timeoutMs: options.timeoutMs },
     );
     return process;
   }
 
-  getProcess(id: string, options?: RequestOptions & ActivityOption): Promise<Process> {
+  getProcess(id: string, options?: AgentRequestOptions): Promise<Process> {
     return this.#withRecheck(() => this.#client.getProcess(id, options), {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
   }
 
   listProcesses(options?: RequestOptions): Promise<Process[]> {
     return this.#withRecheck(() => this.#client.listProcesses(options), {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
   }
 
   killProcess(id: string, options?: RequestOptions): Promise<void> {
     return this.#withRecheck(() => this.#client.killProcess(id, options), {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
   }
 
-  async exposePort(port: number, options?: RequestOptions): Promise<PortExposure> {
-    const { exposure } = await this.#withRecheck(() => this.#client.exposePort(port, options), {
+  exposePort(port: number, options?: RequestOptions): Promise<PortExposure> {
+    return this.#withRecheck(() => this.#client.exposePort(port, options), {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
-    return exposure;
   }
 
   listPorts(options?: RequestOptions): Promise<PortExposure[]> {
-    return this.#withRecheck(() => this.#client.listPorts(options), { signal: options?.signal });
+    return this.#withRecheck(() => this.#client.listPorts(options), {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    });
   }
 
   unexposePort(port: number, options?: RequestOptions): Promise<void> {
     return this.#withRecheck(() => this.#client.unexposePort(port, options), {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
   }
 
   /**
-   * Serves a sticky disk entity on a free drive slot of the running VM. Writes to it are
-   * discarded: nothing is ever committed. Idempotent per entity. Never replayed. The
-   * attachment does not survive `pause()`/`resume()` or a crash, so re-attach after any
-   * resume.
+   * Sends the sandbox a request this handle has no method for, re-checking the sandbox's
+   * state on failure like every other call. Replayed only when `request.idempotent`.
    */
-  async attachDisk(input: DiskAttachInput, options?: RequestOptions): Promise<Disk> {
-    const { disk } = await this.#withRecheck(() => this.#client.attachDisk(input, options), {
-      replay: false,
+  request(request: AgentRequest, options?: AgentRequestOptions): Promise<AgentResponse> {
+    return this.#withRecheck(() => this.#client.request(request, options), {
+      replay: request.idempotent,
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
-    return disk;
-  }
-
-  listDisks(options?: RequestOptions): Promise<Disk[]> {
-    return this.#withRecheck(() => this.#client.listDisks(options), { signal: options?.signal });
   }
 
   async *streamOutput(
     id: string,
-    options: StreamOutputOptions & ActivityOption = {},
+    options: StreamOutputOptions & AgentRequestOptions = {},
   ): AsyncGenerator<OutputChunk, void, undefined> {
     let stdoutFrom = options.stdoutFrom;
     let stderrFrom = options.stderrFrom;
@@ -445,13 +520,13 @@ export class Sandbox implements PublicSandbox {
         return;
       } catch (error) {
         if (!isRecheckCause(error)) throw error;
-        if (error instanceof SandboxTransportError) {
-          if (resumed || error.cause instanceof IdleTimeoutError) throw error;
+        if (isNoResponse(error)) {
+          if (resumed || error instanceof IdleTimeoutError) throw error;
           resumed = true;
         } else if (++goneReplays > GONE_REPLAYS) {
           throw error;
         }
-        await this.#recheck(error, options.signal);
+        await this.#recheck(error, options.signal, options.timeoutMs);
       }
     }
   }
@@ -459,12 +534,14 @@ export class Sandbox implements PublicSandbox {
   readFile(path: string, options?: RequestOptions): Promise<FileContent> {
     return this.#withRecheck(() => this.#client.readFile(path, options), {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
   }
 
   readFileStream(path: string, options?: StreamRequestOptions): Promise<FileStream> {
     return this.#withRecheck(() => this.#client.readFileStream(path, options), {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
   }
 
@@ -472,6 +549,7 @@ export class Sandbox implements PublicSandbox {
     return this.#withRecheck(() => this.#client.writeFile(path, body, options), {
       replay: !(body instanceof ReadableStream),
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     });
   }
 
@@ -480,7 +558,13 @@ export class Sandbox implements PublicSandbox {
     {
       replay = true,
       signal,
-    }: { replay?: boolean | ((error: RecheckCause) => boolean); signal?: AbortSignal } = {},
+      timeoutMs,
+    }: {
+      replay?: boolean | ((error: RecheckCause) => boolean);
+      signal?: AbortSignal;
+      /** For the state read after a failed call; a function is asked when that read starts. */
+      timeoutMs?: number | (() => number | undefined);
+    } = {},
   ): Promise<T> {
     let transportReplayed = false;
     for (let goneReplays = 0; ;) {
@@ -488,10 +572,14 @@ export class Sandbox implements PublicSandbox {
         return await call();
       } catch (error) {
         if (!isRecheckCause(error)) throw error;
-        if (error instanceof SandboxTransportError && transportReplayed) throw error;
-        await this.#recheck(error, signal);
+        if (isNoResponse(error) && transportReplayed) throw error;
+        await this.#recheck(
+          error,
+          signal,
+          typeof timeoutMs === "function" ? timeoutMs() : timeoutMs,
+        );
         if (!(typeof replay === "function" ? replay(error) : replay)) throw error;
-        if (error instanceof SandboxTransportError) {
+        if (isNoResponse(error)) {
           transportReplayed = true;
         } else if (++goneReplays > GONE_REPLAYS) {
           throw error;
@@ -507,14 +595,14 @@ export class Sandbox implements PublicSandbox {
    * re-resolves the hostname instead of reusing a connection to that host. A transport
    * failure is replayed once; a retired socket's answer up to `GONE_REPLAYS` times.
    */
-  async #recheck(cause: RecheckCause, signal?: AbortSignal): Promise<void> {
-    if (signal) await this.#readRecord(signal);
-    else await this.refresh();
+  async #recheck(cause: RecheckCause, signal?: AbortSignal, timeoutMs?: number): Promise<void> {
+    if (signal) await this.#readRecord(signal, timeoutMs);
+    else await this.refresh({ timeoutMs });
     if (isInPauseResumeCycle(this.#record.state)) {
       return this.#waitThroughPauseResume(cause, signal);
     }
     if (this.#record.state !== "running") throw new SandboxNotRunningError(this.#record, { cause });
-    if (cause instanceof SandboxApiError) this.#client.redial();
+    if (cause instanceof ApiError && cause.source === "agent") this.#client.redial();
   }
 
   /**
@@ -528,7 +616,7 @@ export class Sandbox implements PublicSandbox {
   async #waitThroughPauseResume(cause: RecheckCause, signal?: AbortSignal): Promise<void> {
     const from = this.#record.state;
     const started = Date.now();
-    const deadline = started + this.#pauseResumeTimeoutMs;
+    const deadline = started + PAUSE_RESUME_TIMEOUT_MS;
     const cutoff = deadline + READY_POLL_BASE_MS;
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), Math.max(0, cutoff - Date.now()));
@@ -546,15 +634,14 @@ export class Sandbox implements PublicSandbox {
       throw error;
     };
     const timedOut = () =>
-      new SandboxNotRunningError(this.#record, {
-        cause: new SandboxError(
-          `sandbox ${this.id} (${this.#record.state}) did not return to running within ${this.#pauseResumeTimeoutMs}ms`,
-          { cause },
-        ),
-      });
+      new TimeoutError(
+        `sandbox ${this.id} is ${this.#record.state}, not running: did not return to running within ${PAUSE_RESUME_TIMEOUT_MS}ms`,
+        PAUSE_RESUME_TIMEOUT_MS,
+        { cause },
+      );
     const poll = async (): Promise<void> => {
       try {
-        await this.#readRecord(waitSignal);
+        await this.#readRecord(waitSignal, 0);
       } catch (error) {
         if (signal?.aborted) return fail("aborted", signal.reason);
         if (timeout.signal.aborted) return fail("timeout", timedOut());
@@ -591,7 +678,7 @@ export class Sandbox implements PublicSandbox {
         this.#client.redial();
         try {
           waitSignal.throwIfAborted();
-          await this.#raceAbort(
+          await raceAbort(
             this.#waitUntilReady(cutoff - Date.now(), waitSignal, cutoff),
             waitSignal,
           );
@@ -601,17 +688,10 @@ export class Sandbox implements PublicSandbox {
           if (signal?.aborted) return fail("aborted", signal.reason);
           if (timeout.signal.aborted || Date.now() >= cutoff) {
             if (this.#record.state !== "running") return fail("timeout", timedOut());
-            const unreachable = new Error(
-              `sandbox ${this.id} (${this.#record.state}) not reachable within ${this.#pauseResumeTimeoutMs}ms`,
-              { cause: error },
-            );
-            return fail(
-              "timeout",
-              new SandboxTransportError("GET", `${this.#client.baseUrl}/health`, 1, unreachable),
-            );
+            return fail("timeout", this.#unreachable(PAUSE_RESUME_TIMEOUT_MS, error));
           }
           // `running` with no healthy agent inside the budget is a transport failure, not a state one.
-          return fail(error instanceof SandboxTransportError ? "timeout" : "not_running", error);
+          return fail(isNoResponse(error) ? "timeout" : "not_running", error);
         }
         // `waitUntilReady` returns quietly for a record that was paused again mid-wait.
         if (this.#record.state === "running") break;
@@ -622,24 +702,10 @@ export class Sandbox implements PublicSandbox {
     }
   }
 
-  async #raceAbort<T>(read: Promise<T>, signal: AbortSignal): Promise<T> {
-    let rejectAbort: ((reason: unknown) => void) | undefined;
-    const aborted = new Promise<never>((_, reject) => {
-      rejectAbort = reject;
-    });
-    const onAbort = () => rejectAbort?.(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) onAbort();
-    try {
-      return await Promise.race([read, aborted]);
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-    }
-  }
-
-  async #readRecord(signal: AbortSignal): Promise<void> {
+  /** A wait passes its own `timeoutMs`, so its reads are not cut at the client's timeout. */
+  async #readRecord(signal: AbortSignal, timeoutMs?: number): Promise<void> {
     signal.throwIfAborted();
-    const record = await this.#raceAbort(this.#cp.get(this.id), signal);
+    const record = await raceAbort(this.#cp.get(this.id, { signal, timeoutMs }), signal);
     signal.throwIfAborted();
     this.#record = record;
   }
@@ -665,29 +731,76 @@ export class Sandbox implements PublicSandbox {
         lastError = error;
         if (isSandboxGone(error)) this.#client.redial();
       }
-      if (signal) await this.#readRecord(signal);
-      else await this.refresh();
+      const unreachable = (cause: unknown) => this.#unreachable(timeoutMs, cause);
+      try {
+        if (signal) await this.#readRecord(signal, remainingMs(cutoff));
+        else await this.refresh({ timeoutMs: remainingMs(cutoff) });
+      } catch (error) {
+        // The read is cut at the cutoff, so its timeout there is the wait running out.
+        if (!cutAt(cutoff, error)) throw error;
+        throw unreachable(lastError);
+      }
       if (isTerminal(this.#record.state))
         throw new SandboxNotRunningError(this.#record, { cause: lastError });
       // Paused mid-attach: like a record that was paused to begin with, there is no agent to wait for.
       if (isPaused(this.#record.state)) return;
       const delay = Math.min(READY_POLL_MAX_MS, READY_POLL_BASE_MS * 2 ** attempt);
-      if (Date.now() + delay > cutoff) {
-        throw new SandboxTransportError(
-          "GET",
-          `${this.#client.baseUrl}/health`,
-          attempt + 1,
-          new Error(
-            `sandbox ${this.id} (${this.#record.state}) not reachable within ${timeoutMs}ms`,
-            {
-              cause: lastError,
-            },
-          ),
-        );
-      }
+      if (Date.now() + delay > cutoff) throw unreachable(lastError);
       await sleep(delay, signal);
     }
   }
+}
+
+interface LifecycleWait {
+  signal: AbortSignal | undefined;
+  timeoutMs: number;
+  cutoff: number;
+}
+
+function lifecycleWait(options: SandboxAttachOptions, request: RequestOptions): LifecycleWait {
+  const timeoutMs = request.timeoutMs ?? options.timeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS;
+  return { signal: request.signal, timeoutMs, cutoff: cutoffAfter(timeoutMs) };
+}
+
+/** When a wait of `timeoutMs` ends; `0` is no bound. */
+function cutoffAfter(timeoutMs: number): number {
+  return timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+}
+
+/** The `timeoutMs` for a request inside a wait that ends at `cutoff`. */
+function remainingMs(cutoff: number): number {
+  return cutoff === Infinity ? 0 : Math.max(1, cutoff - Date.now());
+}
+
+/**
+ * Whether `error` is a request inside a wait being cut when the wait ends at `cutoff`. A timer
+ * can fire a millisecond before `Date.now()` reaches the time it was set for.
+ */
+function cutAt(cutoff: number, error: unknown): boolean {
+  return isNoResponse(error) && Date.now() >= cutoff - TIMER_EARLY_MS;
+}
+
+async function raceAbort<T>(read: Promise<T>, signal: AbortSignal): Promise<T> {
+  let rejectAbort: ((reason: unknown) => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  const onAbort = () => rejectAbort?.(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
+  try {
+    return await Promise.race([read, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function abortAt(
+  controller: AbortController,
+  at: number,
+): ReturnType<typeof setTimeout> | undefined {
+  if (at === Infinity) return undefined;
+  return setTimeout(() => controller.abort(), Math.max(0, at - Date.now()));
 }
 
 function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -723,7 +836,7 @@ function isTerminal(state: string): boolean {
 }
 
 function isRecheckCause(error: unknown): error is RecheckCause {
-  return error instanceof SandboxTransportError || isSandboxGone(error);
+  return isNoResponse(error) || isSandboxGone(error);
 }
 
 /**
@@ -732,8 +845,8 @@ function isRecheckCause(error: unknown): error is RecheckCause {
  */
 function isNotReadyYet(error: unknown): boolean {
   return (
-    error instanceof SandboxTransportError ||
-    (error instanceof SandboxApiError && error.code === "unavailable") ||
+    isNoResponse(error) ||
+    (error instanceof ApiError && error.source === "agent" && error.code === "unavailable") ||
     isSandboxGone(error)
   );
 }
@@ -751,11 +864,11 @@ function sharedTokenProvider(
   attached: SharedToken,
 ): TokenProvider {
   let held: string | undefined;
-  return async () => {
+  return async (mintOptions) => {
     const next =
       held === undefined
-        ? (await tokens.reuse(id, attached)).token
-        : await tokens.refresh(id, held);
+        ? (await tokens.reuse(id, attached, mintOptions)).token
+        : await tokens.refresh(id, held, mintOptions);
     held = next.token;
     return next;
   };

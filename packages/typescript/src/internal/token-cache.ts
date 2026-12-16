@@ -1,9 +1,10 @@
-import { ControlPlaneError } from "../errors.js";
+import { ApiError } from "../errors.js";
+import type { RequestOptions } from "../types.js";
 import type { MintedToken, SandboxControlPlane } from "./control-plane.js";
 import { DEFAULT_REFRESH_FRACTION } from "./token.js";
 
 const MAX_SANDBOXES = 1_000;
-/** For a 429 without `Retry-After`; the backend's token limits are per minute. */
+/** For a 429 without `Retry-After`; the API's token limits are per minute. */
 const RATE_LIMIT_HOLD_MS = 60_000;
 
 const caches = new WeakMap<SandboxControlPlane, SandboxTokens>();
@@ -34,7 +35,7 @@ export class SandboxTokens {
   private readonly cp: SandboxControlPlane;
   private readonly tokens = new Map<string, SharedToken>();
   private readonly minting = new Map<string, Promise<SharedToken>>();
-  private readonly holds = new Map<string, { untilMs: number; error: ControlPlaneError }>();
+  private readonly holds = new Map<string, { untilMs: number; error: ApiError }>();
 
   constructor(cp: SandboxControlPlane) {
     this.cp = cp;
@@ -43,11 +44,12 @@ export class SandboxTokens {
   /**
    * The cached token for `id` while fresh, else a new one. `attached` is the
    * token a handle already holds, still used if the cache evicted `id`.
+   * `mintOptions` apply to a mint this call starts, not to one it joins.
    */
-  reuse(id: string, attached?: SharedToken): Promise<SharedToken> {
+  reuse(id: string, attached?: SharedToken, mintOptions?: RequestOptions): Promise<SharedToken> {
     const cached = this.tokens.get(id) ?? attached;
     if (cached && Date.now() < cached.reuseUntilMs) return Promise.resolve(cached);
-    return this.mint(id);
+    return this.mint(id, mintOptions);
   }
 
   /**
@@ -55,26 +57,30 @@ export class SandboxTokens {
    * replaced `held` with it, else a new one. A still-fresh cached token equal to
    * `held` is one the agent rejected, so it is never handed back.
    */
-  async refresh(id: string, held: string): Promise<MintedToken> {
+  async refresh(id: string, held: string, mintOptions?: RequestOptions): Promise<MintedToken> {
     const cached = this.tokens.get(id);
     if (cached && cached.token.token !== held && Date.now() < cached.reuseUntilMs) {
       return cached.token;
     }
-    return (await this.mint(id)).token;
+    return (await this.mint(id, mintOptions)).token;
   }
 
-  private mint(id: string): Promise<SharedToken> {
+  private mint(id: string, mintOptions?: RequestOptions): Promise<SharedToken> {
     const hold = this.holds.get(id);
     if (hold && Date.now() < hold.untilMs) return Promise.reject(hold.error);
     const inflight = this.minting.get(id);
     if (inflight) return inflight;
 
     const minting = this.cp
-      .mintToken(id)
+      .mintToken(id, mintOptions)
       .then(
         (token) => this.remember(id, token),
         (error: unknown) => {
-          if (error instanceof ControlPlaneError && error.status === 429) {
+          if (
+            error instanceof ApiError &&
+            error.source === "control_plane" &&
+            error.status === 429
+          ) {
             const untilMs = Date.now() + (error.retryAfterMs ?? RATE_LIMIT_HOLD_MS);
             bounded(this.holds, id, { untilMs, error });
           }

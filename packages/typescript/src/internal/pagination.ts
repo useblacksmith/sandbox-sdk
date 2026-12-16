@@ -1,4 +1,4 @@
-import { SandboxError } from "../errors.js";
+import { BlacksmithError } from "../errors.js";
 import type { Page } from "../resources.js";
 
 /** What one list request returns: the records, and where the next request starts. */
@@ -25,7 +25,7 @@ class ListPage<T> implements Page<T> {
 
   async getNextPage(): Promise<Page<T>> {
     if (this.nextCursor === undefined) {
-      throw new SandboxError("this is the last page; check hasNextPage() before getNextPage()");
+      throw new BlacksmithError("this is the last page; check hasNextPage() before getNextPage()");
     }
     return new ListPage(await this.fetchPage(this.nextCursor), this.fetchPage);
   }

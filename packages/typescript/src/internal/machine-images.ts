@@ -1,53 +1,51 @@
 /**
- * Machine images over the backend's `/api/v1/machines` (`Api\V1\MachinesController`), shaped
- * like `blacksmith image` (cli/cmd/image_run.go, image_publish.go): `run` starts a recipe's
- * script and returns a handle to follow or await it, and `publish` makes the run that succeeded
- * the image's next version.
+ * Machine images over the API's `/api/v1/machines`, shaped like `blacksmith image`: `run`
+ * starts a recipe's script and returns a handle to follow or await it, and `publish` makes
+ * the run that succeeded the image's next version.
  */
 import * as z from "zod";
 import {
-  ControlPlaneError,
+  ApiError,
+  BlacksmithError,
   ImageBuildError,
   type ImageBuildFailure,
-  SandboxError,
+  TimeoutError,
+  TransportError,
 } from "../errors.js";
-import type {
-  ImageRecipe,
-  ImageRecord,
-  ImageRun,
-  ImageRunResult,
-  ImageVersion,
-  ImageWaitOptions,
-  Images,
-} from "../resources.js";
-import type { OutputChunk, OutputExitChunk } from "../types.js";
+import type { ImageRecipe, ImageRecord, ImageRun, ImageRunResult, Images } from "../resources.js";
+import type { ImageRunOptions, OutputChunk, OutputExitChunk, RequestOptions } from "../types.js";
 import { toOutputChunk } from "./wire.js";
 
 export type RequestFn = (
   method: "GET" | "POST" | "DELETE",
   path: string,
   json?: Record<string, unknown>,
-  timeoutMs?: number,
-  signal?: AbortSignal,
+  options?: RequestOptions,
+  headers?: Record<string, string>,
 ) => Promise<Record<string, unknown>>;
 
 const BASE_PATH = "/api/v1/machines";
-/** Run and publish boot a sandbox inside the request (MachineRunService::BOOT_WAIT_SECONDS is 60). */
+/** Run and publish boot a sandbox inside the request, which the API waits on for up to 60 seconds. */
 const BOOT_TIMEOUT_MS = 120_000;
+/** A timer can fire this long before `Date.now()` reaches the time it was set for. */
+const TIMER_EARLY_MS = 5;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-/** MachineRunService::TRACE_MARKER's byte, which the CLI and dashboard drop before each `+`. */
+/** The byte the API puts before each `+` of a trace line; it is dropped from the output. */
 const TRACE_MARKER = 0x1f;
 
-/** The CLI's intervals: output fast while it flows, slower while the script is quiet. */
+/** Poll intervals: output fast while it flows, slower while the script is quiet. */
 const polling = { outputBusyMs: 150, outputIdleMs: 600, buildMs: 5_000 };
 
 const BuildState = z.enum(["queued", "building", "copying", "ready", "failed"]);
 
+const Timestamp = z.iso.datetime({ offset: true }).transform((value) => new Date(value));
+
 const Machine = z.object({
   id: z.string(),
   published_version: z.number().int().nullable(),
-  build_status: BuildState.nullable(),
-  build_error: z.string().nullable(),
+  created_at: Timestamp,
+  updated_at: Timestamp,
+  last_published_at: Timestamp.nullable(),
   draft: z.object({
     name: z.string(),
     base: z.string(),
@@ -68,6 +66,8 @@ const Version = z.object({
   version: z.number().int(),
   build_status: BuildState,
   build_error: z.string().nullable(),
+  /** The run whose sandbox is the version's build. */
+  run_id: z.string().nullable(),
 });
 
 const Output = z.object({ events: z.array(z.unknown()) });
@@ -75,7 +75,7 @@ const Output = z.object({ events: z.array(z.unknown()) });
 function parse<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) {
-    throw new SandboxError(`invalid control plane ${what} response`, { cause: parsed.error });
+    throw new BlacksmithError(`invalid control plane ${what} response`, { cause: parsed.error });
   }
   return parsed.data;
 }
@@ -86,20 +86,20 @@ function toImageRecord(raw: Record<string, unknown>): ImageRecord {
     id: machine.id,
     name: machine.draft.name,
     base: machine.draft.base,
-    architecture: machine.draft.architecture,
+    arch: machine.draft.architecture,
     buildScript: machine.draft.buildScript ?? "",
-    raw,
+    createdAt: machine.created_at,
+    updatedAt: machine.updated_at,
   };
   if (machine.published_version !== null) {
     record.version = machine.published_version;
-    record.ref = `bmi/${machine.draft.name}:${machine.published_version}`;
+    record.ref = `bmi/${machine.draft.name}`;
   }
-  if (machine.build_status !== null) record.state = machine.build_status;
-  if (machine.build_error !== null) record.error = machine.build_error;
+  if (machine.last_published_at !== null) record.lastPublishedAt = machine.last_published_at;
   return record;
 }
 
-/** The CLI's describeMachineExit, from the run's exit chunk. */
+/** What the run's exit chunk says about how it ended. */
 function failureOf(exit: OutputExitChunk | undefined): ImageBuildFailure {
   if (exit?.timedOut) return { reason: "timed_out" };
   if (exit?.state === "exited" && exit.exitCode !== undefined) {
@@ -121,6 +121,8 @@ function describe(failure: ImageBuildFailure): string {
       return "was stopped";
     case "build_failed":
       return `v${failure.version} failed to build: ${failure.error}`;
+    case "replaced":
+      return `v${failure.version} was replaced by another publish before this run's build was seen to end`;
   }
 }
 
@@ -139,14 +141,45 @@ function delay(ms: number, signal: AbortSignal | undefined): Promise<void> {
   });
 }
 
-export class HttpMachineImages implements Images {
-  constructor(private readonly request: RequestFn) {}
+/** One `run`, `wait`, `publish` or `output` call: its signal, and when its `timeoutMs` ends. */
+interface Wait {
+  signal: AbortSignal | undefined;
+  timeoutMs: number;
+  /** `Infinity` without a `timeoutMs`. */
+  cutoff: number;
+  /** What the call waits for, for its timeout error. */
+  what: string;
+}
 
-  async run(recipe: ImageRecipe, options: ImageWaitOptions = {}): Promise<ImageRun> {
-    const { signal } = options;
+function waitFor(what: string, options: RequestOptions): Wait {
+  const timeoutMs = options.timeoutMs ?? 0;
+  const cutoff = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+  return { signal: options.signal, timeoutMs, cutoff, what };
+}
+
+function timedOut(wait: Wait, cause?: unknown): TimeoutError {
+  return new TimeoutError(`${wait.what} took longer than ${wait.timeoutMs}ms`, wait.timeoutMs, {
+    cause,
+  });
+}
+
+export class HttpMachineImages implements Images {
+  /** The boot request's timeout: the client's when that is longer or disabled. */
+  private readonly bootTimeoutMs: number;
+
+  constructor(
+    private readonly request: RequestFn,
+    /** The client's per-request timeout; `0` is none. */
+    private readonly requestTimeoutMs: number,
+  ) {
+    this.bootTimeoutMs = requestTimeoutMs > 0 ? Math.max(BOOT_TIMEOUT_MS, requestTimeoutMs) : 0;
+  }
+
+  async run(recipe: ImageRecipe, options: ImageRunOptions = {}): Promise<ImageRun> {
+    const wait = waitFor(`starting a run of image ${recipe.name}`, options);
     const body = {
       base: recipe.base,
-      architecture: recipe.architecture,
+      architecture: recipe.arch,
       build_script: recipe.buildScript,
       variables: [
         ...Object.entries(recipe.variables ?? {}).map(([key, value]) => ({
@@ -161,48 +194,55 @@ export class HttpMachineImages implements Images {
         })),
       ],
     };
-    const machine = (await this.find(recipe.name)) ?? (await this.createMachine(recipe.name, body));
+    const machine =
+      (await this.findWithin(wait, recipe.name)) ??
+      (await this.createMachine(recipe.name, body, wait));
     const { id } = parse(z.object({ id: z.string() }), machine, "machine");
 
     const runsPath = `${machinePath(id)}/runs`;
-    const started = await this.request("POST", runsPath, body, BOOT_TIMEOUT_MS, signal);
+    const headers: Record<string, string> = {};
+    if (options.idempotencyKey !== undefined) headers["Idempotency-Key"] = options.idempotencyKey;
+    const started = await this.send(wait, "POST", runsPath, body, this.bootTimeoutMs, headers);
     const run = parse(Run, started.run, "machine run");
     return new HttpImageRun(this, run.id, run.machine_id, run.image);
   }
 
-  /** Follows the run's output to its exit, which is what settles the run's status on the backend. */
-  async wait(runId: string, options: ImageWaitOptions = {}): Promise<ImageRunResult> {
-    const { signal } = options;
+  /** Follows the run's output to its exit, which is what settles the run's status. */
+  wait(runId: string, options: RequestOptions = {}): Promise<ImageRunResult> {
+    return this.settle(runId, waitFor(`run ${runId}`, options));
+  }
+
+  private async settle(runId: string, wait: Wait): Promise<ImageRunResult> {
     let exit: OutputExitChunk | undefined;
-    for await (const chunk of this.streamOutput(runId, { signal })) {
+    for await (const chunk of this.follow(runId, wait)) {
       if (chunk.type === "exit") exit = chunk;
     }
-    const fetched = await this.request("GET", runPath(runId), undefined, undefined, signal);
+    const fetched = await this.send(wait, "GET", runPath(runId));
     const run = parse(Run, fetched.run, "machine run");
     if (run.status !== "succeeded") {
       const failure = failureOf(exit);
       throw new ImageBuildError(`run ${run.id} ${describe(failure)}`, run.id, failure);
     }
-    return { id: run.id, imageId: run.machine_id, image: run.image, status: "succeeded" };
+    return { id: run.id, imageId: run.machine_id, image: run.image };
   }
 
-  async publish(runId: string, options: ImageWaitOptions = {}): Promise<ImageVersion> {
-    const { signal } = options;
-    const run = await this.wait(runId, options);
+  async publish(runId: string, options: RequestOptions = {}): Promise<string> {
+    const wait = waitFor(`publishing run ${runId}`, options);
+    const run = await this.settle(runId, wait);
     const versionsPath = `${machinePath(run.imageId)}/versions`;
-    const published = await this.request(
-      "POST",
-      versionsPath,
-      { run_id: run.id },
-      BOOT_TIMEOUT_MS,
-      signal,
-    );
+    const body = { run_id: run.id };
+    const published = await this.send(wait, "POST", versionsPath, body, this.bootTimeoutMs);
     let version = parse(Version, published.version, "machine version");
     while (version.build_status !== "ready" && version.build_status !== "failed") {
-      await delay(polling.buildMs, signal);
+      await this.pause(wait, polling.buildMs);
       const polledPath = `${versionsPath}/${version.version}`;
-      const polled = await this.request("GET", polledPath, undefined, undefined, signal);
+      const polled = await this.send(wait, "GET", polledPath);
       version = parse(Version, polled.version, "machine version");
+      // A failed version's number goes to the next publish, so the version polled may now be another run's.
+      if (version.run_id !== run.id) {
+        const failure: ImageBuildFailure = { reason: "replaced", version: version.version };
+        throw new ImageBuildError(`${run.image} ${describe(failure)}`, run.id, failure);
+      }
     }
     if (version.build_status === "failed") {
       const failure: ImageBuildFailure = {
@@ -212,67 +252,116 @@ export class HttpMachineImages implements Images {
       };
       throw new ImageBuildError(`${run.image} ${describe(failure)}`, run.id, failure);
     }
-    return { version: version.version, ref: `bmi/${run.image}:${version.version}` };
+    return `bmi/${run.image}`;
   }
 
-  async get(idOrName: string): Promise<ImageRecord> {
+  async get(idOrName: string, options?: RequestOptions): Promise<ImageRecord> {
     if (UUID.test(idOrName)) {
-      const body = await this.request("GET", machinePath(idOrName));
+      const body = await this.request("GET", machinePath(idOrName), undefined, options);
       return toImageRecord(asMachine(body.machine));
     }
-    const found = await this.find(idOrName);
+    const found = await this.find(idOrName, options);
     if (found === undefined) {
-      throw new ControlPlaneError(404, "not_found", `Image ${idOrName} not found`);
+      throw new ApiError({
+        source: "control_plane",
+        status: 404,
+        code: "not_found",
+        message: `Image ${idOrName} not found`,
+      });
     }
     return toImageRecord(found);
   }
 
-  async list(): Promise<ImageRecord[]> {
-    return (await this.listRaw()).map(toImageRecord);
+  async list(options?: RequestOptions): Promise<ImageRecord[]> {
+    return (await this.listRaw(options)).map(toImageRecord);
   }
 
-  async delete(idOrName: string): Promise<void> {
-    const { id } = await this.get(idOrName);
-    await this.request("DELETE", machinePath(id));
+  async delete(idOrName: string, options?: RequestOptions): Promise<void> {
+    const { id } = await this.get(idOrName, options);
+    await this.request("DELETE", machinePath(id), undefined, options);
   }
 
-  private async listRaw(): Promise<Record<string, unknown>[]> {
-    const { machines } = parse(
-      z.object({ machines: z.array(z.record(z.string(), z.unknown())) }),
-      await this.request("GET", BASE_PATH),
-      "machine list",
-    );
-    return machines;
+  private async listRaw(options?: RequestOptions): Promise<Record<string, unknown>[]> {
+    return machinesOf(await this.request("GET", BASE_PATH, undefined, options));
   }
 
-  private async find(name: string): Promise<Record<string, unknown> | undefined> {
-    return (await this.listRaw()).find((raw) => nameOf(raw) === name);
+  private async findWithin(wait: Wait, name: string): Promise<Record<string, unknown> | undefined> {
+    const machines = machinesOf(await this.send(wait, "GET", BASE_PATH));
+    return machines.find((raw) => nameOf(raw) === name);
+  }
+
+  /** A request inside `wait`: cut at the client's timeout, or `timeoutMs`, and at the wait's end. */
+  private async send(
+    wait: Wait,
+    method: "GET" | "POST",
+    path: string,
+    json?: Record<string, unknown>,
+    timeoutMs = this.requestTimeoutMs,
+    headers?: Record<string, string>,
+  ): Promise<Record<string, unknown>> {
+    const left = wait.cutoff - Date.now();
+    if (left <= 0) throw timedOut(wait);
+    const bounded = timeoutMs > 0 ? Math.min(timeoutMs, left) : left;
+    const options = { signal: wait.signal, timeoutMs: bounded === Infinity ? 0 : bounded };
+    try {
+      return await this.request(method, path, json, options, headers);
+    } catch (error) {
+      const cutByWait = Date.now() >= wait.cutoff - TIMER_EARLY_MS;
+      if ((error instanceof TransportError || error instanceof TimeoutError) && cutByWait)
+        throw timedOut(wait, error);
+      throw error;
+    }
+  }
+
+  /** Sleeps between polls; a wait that ends first throws its timeout. */
+  private async pause(wait: Wait, ms: number): Promise<void> {
+    const left = wait.cutoff - Date.now();
+    await delay(Math.max(0, Math.min(ms, left)), wait.signal);
+    if (left <= ms) throw timedOut(wait);
+  }
+
+  private async find(
+    name: string,
+    options?: RequestOptions,
+  ): Promise<Record<string, unknown> | undefined> {
+    return (await this.listRaw(options)).find((raw) => nameOf(raw) === name);
   }
 
   /** A concurrent first run can create the name between our list and create: use its machine. */
-  private async createMachine(name: string, body: Record<string, unknown>): Promise<unknown> {
+  private async createMachine(
+    name: string,
+    body: Record<string, unknown>,
+    wait: Wait,
+  ): Promise<unknown> {
     try {
-      return (await this.request("POST", BASE_PATH, { name, ...body })).machine;
+      return (await this.send(wait, "POST", BASE_PATH, { name, ...body })).machine;
     } catch (error) {
-      if (!(error instanceof ControlPlaneError) || error.status !== 422 || !error.details?.name) {
+      if (
+        !(error instanceof ApiError && error.source === "control_plane") ||
+        error.status !== 422 ||
+        !error.details?.name
+      ) {
         throw error;
       }
-      const existing = await this.find(name);
+      const existing = await this.findWithin(wait, name);
       if (existing === undefined) throw error;
       return existing;
     }
   }
 
-  /** The CLI's followMachineOutput, polling the backend until the run's exit event. */
+  /** Polls the API for the run's output until its exit event. */
   async *streamOutput(
     runId: string,
-    options: ImageWaitOptions = {},
+    options: RequestOptions = {},
   ): AsyncGenerator<OutputChunk, void, undefined> {
-    const { signal } = options;
+    yield* this.follow(runId, waitFor(`the output of run ${runId}`, options));
+  }
+
+  private async *follow(runId: string, wait: Wait): AsyncGenerator<OutputChunk, void, undefined> {
     const to = { stdout: 0, stderr: 0 };
     for (;;) {
       const path = `${runPath(runId)}/output?stdout_from=${to.stdout}&stderr_from=${to.stderr}`;
-      const read = await this.request("GET", path, undefined, undefined, signal);
+      const read = await this.send(wait, "GET", path);
       const { events } = parse(Output, read, "machine run output");
       for (const event of events) {
         const chunk = toOutputChunk(event);
@@ -288,7 +377,7 @@ export class HttpMachineImages implements Images {
         to[chunk.type] = Math.max(to[chunk.type], chunk.offset + chunk.data.length);
         yield { ...chunk, data: chunk.data.filter((byte) => byte !== TRACE_MARKER) };
       }
-      await delay(events.length > 0 ? polling.outputBusyMs : polling.outputIdleMs, signal);
+      await this.pause(wait, events.length > 0 ? polling.outputBusyMs : polling.outputIdleMs);
     }
   }
 }
@@ -305,11 +394,11 @@ class HttpImageRun implements ImageRun {
     this.#images = images;
   }
 
-  wait(options?: ImageWaitOptions): Promise<ImageRunResult> {
+  wait(options?: RequestOptions): Promise<ImageRunResult> {
     return this.#images.wait(this.id, options);
   }
 
-  output(options?: ImageWaitOptions): AsyncIterable<OutputChunk> {
+  output(options?: RequestOptions): AsyncIterable<OutputChunk> {
     return this.#images.streamOutput(this.id, options);
   }
 }
@@ -324,6 +413,11 @@ function runPath(id: string): string {
 
 function asMachine(value: unknown): Record<string, unknown> {
   return parse(z.record(z.string(), z.unknown()), value, "machine");
+}
+
+function machinesOf(body: Record<string, unknown>): Record<string, unknown>[] {
+  const List = z.object({ machines: z.array(z.record(z.string(), z.unknown())) });
+  return parse(List, body, "machine list").machines;
 }
 
 function nameOf(raw: Record<string, unknown>): string | undefined {

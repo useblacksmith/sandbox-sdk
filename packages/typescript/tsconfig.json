@@ -7,5 +7,5 @@
     "noImplicitOverride": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src", "test", "*.config.ts"]
+  "include": ["src", "*.config.ts"]
 }

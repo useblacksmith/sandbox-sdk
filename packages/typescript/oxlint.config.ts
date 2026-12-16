@@ -3,7 +3,7 @@ import { defineConfig } from "oxlint";
 export default defineConfig({
   plugins: ["typescript", "import", "unicorn", "node"],
   env: { builtin: true, es2018: true, node: true },
-  ignorePatterns: ["dist/**", "node_modules/**", "src/generated/**"],
+  ignorePatterns: ["dist/**", "node_modules/**"],
   rules: {
     "typescript/no-floating-promises": "off",
     "import/no-named-as-default": "warn",
