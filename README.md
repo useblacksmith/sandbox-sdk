@@ -11,12 +11,12 @@ microVMs you drive over HTTP. Run commands, start long-lived processes and
 stream their output, move files, expose ports, pause or resume, and start new
 sandboxes from a snapshot.
 
-Each language has its own package under `packages/`, with a README that covers
+Each language has its own top-level directory, with a README that covers
 installation and the full API.
 
-| Language   | Package                                                                          | Path                  | Status  |
-| ---------- | -------------------------------------------------------------------------------- | --------------------- | ------- |
-| TypeScript | [`@useblacksmith/sandbox`](https://www.npmjs.com/package/@useblacksmith/sandbox) | `packages/typescript` | Preview |
+| Language   | Package                                                                          | Path         | Status  |
+| ---------- | -------------------------------------------------------------------------------- | ------------ | ------- |
+| TypeScript | [`@useblacksmith/sandbox`](https://www.npmjs.com/package/@useblacksmith/sandbox) | `typescript` | Preview |
 
 ## Quickstart (TypeScript)
 
@@ -48,7 +48,7 @@ for await (const chunk of sandbox.streamOutput(build.id, { follow: true })) {
 await sandbox.delete();
 ```
 
-The [TypeScript README](./packages/typescript/README.md) covers the full API:
+The [TypeScript README](./typescript/README.md) covers the full API:
 lifetime limits, exposed ports, snapshots, errors and timeouts, and how the SDK
 authenticates to a sandbox.
 
@@ -63,11 +63,10 @@ SDK returns may change.
 File issues and feature requests for any SDK in the
 [issue tracker](https://github.com/useblacksmith/sandbox-sdk/issues).
 
-`packages/typescript` is mirrored from Blacksmith's internal monorepo. Changes
-arrive as `copybara/sandbox-sdk` pull requests that are reviewed and merged
-here, so a pull request against that directory is ported to the monorepo rather
-than merged. Everything else (this README, CI, other language packages) is
-edited here directly.
+This repository is mirrored from Blacksmith's internal monorepo. Changes arrive
+as `copybara/sandbox-sdk` pull requests that are reviewed and merged here, and
+each one replaces every file, so a pull request opened here is ported to the
+monorepo rather than merged.
 
 Each package has its own CI workflow, which runs only when that package changes.
 

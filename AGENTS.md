@@ -1,3 +1,12 @@
+## Everything here is public
+
+This directory is the root of the public repository
+[useblacksmith/sandbox-sdk](https://github.com/useblacksmith/sandbox-sdk). It is
+edited in Blacksmith's internal monorepo and copied out with Copybara, so write
+every file and comment in it for an outside reader: no internal
+service names, hostnames, repository paths, ticket ids or links that need a
+Blacksmith login.
+
 ## Customer privacy before publication
 
 Every contributor and agent must anonymize private customer context before creating or updating public PR titles, bodies, comments and reviews; branch names and commit messages; or committed code, tests, fixtures and documentation. Never copy private customer data from support threads, incident investigations, logs or connected sources into this repository.
