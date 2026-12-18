@@ -113,7 +113,9 @@ export class SandboxClient {
   constructor(options: SandboxClientOptions) {
     this.baseUrl = resolveBaseUrl(options.baseUrl);
     this.tokens = new TokenSource({ tokenProvider: options.tokenProvider });
-    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    const fetchImpl = options.fetch ?? globalThis.fetch;
+    // Called with no receiver: a browser's fetch throws "Illegal invocation" when `this` is not the window.
+    this.fetchImpl = (input, init) => fetchImpl(input, init);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 

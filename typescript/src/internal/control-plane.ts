@@ -169,7 +169,9 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     if (!options.apiKey) throw new TypeError("apiKey is required");
     this.apiKey = options.apiKey;
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
-    this.fetchImpl = options.fetch ?? globalThis.fetch;
+    const fetchImpl = options.fetch ?? globalThis.fetch;
+    // Called with no receiver: a browser's fetch throws "Illegal invocation" when `this` is not the window.
+    this.fetchImpl = (input, init) => fetchImpl(input, init);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.images = { snapshots: new HttpImageSnapshots((m, p, j, o) => this.request(m, p, j, o)) };
     this.machineImages = new HttpMachineImages(
