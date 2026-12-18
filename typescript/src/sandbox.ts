@@ -51,28 +51,28 @@ export interface Sandbox {
 
   refresh(requestOptions?: RequestOptions): Promise<SandboxRecord>;
   /**
-   * Resolves once the sandbox is `paused`, its boot disk kept. `timeoutMs` bounds the whole
+   * Resolves once the sandbox is `stopped`, its boot disk kept. `timeoutMs` bounds the whole
    * wait (default: the client's `timeoutMs`, 30s without one; `0` waits without a bound). Throws `TimeoutError` when the sandbox is
-   * not `paused` within it, and `SandboxError` when it leaves the pause for another state.
+   * not `stopped` within it, and `SandboxError` when it leaves the stop for another state.
    * The last state read starts at `timeoutMs`, so the call settles up to one request after
-   * it, and a `paused` that read reports resolves the call. `signal` stops the wait; a pause
+   * it, and a `stopped` that read reports resolves the call. `signal` stops the wait; a stop
    * already requested carries on.
    */
-  pause(requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  stop(requestOptions?: RequestOptions): Promise<SandboxRecord>;
   /**
    * Resolves once the sandbox is `running` and answers `GET /health`, so the next call to it
    * does not wait. `timeoutMs` bounds the whole wait (default: the client's `timeoutMs`, 30s without one; `0` waits without a bound).
    * Throws `TimeoutError` when the sandbox is not `running` and answering within it, and
    * `SandboxNotRunningError` when it leaves the resume for another state.
-   * The last state read starts at `timeoutMs`, as for `pause()`. `signal` stops the wait; a
+   * The last state read starts at `timeoutMs`, as for `stop()`. `signal` stops the wait; a
    * resume already requested carries on.
    */
   resume(requestOptions?: RequestOptions): Promise<SandboxRecord>;
   /**
-   * Asks for the pause and resolves once the Blacksmith API accepts it, usually with the
-   * record still `pausing`. `pause()` is this plus the wait for `paused`.
+   * Asks for the stop and resolves once the Blacksmith API accepts it, usually with the
+   * record still `stopping`. `stop()` is this plus the wait for `stopped`.
    */
-  requestPause(requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  requestStop(requestOptions?: RequestOptions): Promise<SandboxRecord>;
   /**
    * Asks for the resume and resolves once the Blacksmith API accepts it, usually with the
    * record still `resuming`. `resume()` is this plus the wait for a `running` sandbox that
@@ -83,7 +83,7 @@ export interface Sandbox {
   /**
    * Asks the sandbox whether it is healthy, without re-checking its state: the caller
    * decides what a failure means. The request itself is retried like any other call to
-   * the sandbox, so some failures (a dropped connection, a `sandbox_paused` answer from
+   * the sandbox, so some failures (a dropped connection, a `sandbox_stopped` answer from
    * an old host) are retried before they are thrown.
    */
   health(requestOptions?: RequestOptions): Promise<void>;

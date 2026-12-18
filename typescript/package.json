@@ -1,7 +1,7 @@
 {
-  "name": "@useblacksmith/sandbox",
+  "name": "@useblacksmith/sdk",
   "version": "0.1.0",
-  "description": "TypeScript SDK for Blacksmith sandboxes: create them, run commands and processes, read and write files, expose ports, snapshot and pause",
+  "description": "TypeScript SDK for Blacksmith sandboxes: create them, run commands and processes, read and write files, expose ports, snapshot and stop",
   "license": "MIT",
   "type": "module",
   "engines": {

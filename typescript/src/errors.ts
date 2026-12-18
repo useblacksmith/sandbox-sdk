@@ -1,4 +1,5 @@
 import * as z from "zod";
+import { errorCodeFromWire, sandboxStateFromWire } from "./wire-names.js";
 
 /** Codes the sandbox's agent sends (`exec`, files, processes, ports). */
 export type AgentErrorCode =
@@ -11,12 +12,12 @@ export type AgentErrorCode =
   | "timeout"
   | "unavailable"
   | "sandbox_failed"
-  | "sandbox_paused"
+  | "sandbox_stopped"
   | "sandbox_deleted"
   | "insufficient_storage"
   | "internal";
 
-/** Codes the Blacksmith API sends (create, pause, resume, delete, snapshots, images). */
+/** Codes the Blacksmith API sends (create, stop, resume, delete, snapshots, images). */
 export type ControlPlaneErrorCode =
   | "unauthorized"
   | "forbidden"
@@ -52,7 +53,7 @@ export class SandboxError extends BlacksmithError {}
 
 /**
  * A `timeoutMs` (the call's, or the client's) ran out before the call finished. The caller
- * stopped waiting; what it waited on may still happen: a `pause`, `resume`, `create` or image
+ * stopped waiting; what it waited on may still happen: a `stop`, `resume`, `create` or image
  * build carries on, and a request that timed out may have reached the server.
  */
 export class TimeoutError extends BlacksmithError {
@@ -201,7 +202,12 @@ function parseEnvelope(
   const parsed = Envelope.safeParse(json);
   if (!parsed.success) return undefined;
   const { code, message, details, status } = parsed.data.error;
-  return { code, message, details, sandboxState: status };
+  return {
+    code: errorCodeFromWire(code),
+    message,
+    details,
+    sandboxState: status === undefined ? undefined : sandboxStateFromWire(status),
+  };
 }
 
 function codeForStatus(status: number): ErrorCode {
@@ -248,13 +254,13 @@ function describeCause(cause: unknown): string {
  * `details` of a 429 `concurrency_limit`: one of the organization's sandbox limits is used up.
  *
  * - `scope: "sandbox_vcpus"`: vCPUs of the organization's sandboxes holding a VM, across all
- *   regions. Paused sandboxes do not count. `requested` is the refused sandbox's vCPUs.
- * - `scope: "sandboxes"`: the organization's sandboxes across all regions, paused ones included,
+ *   regions. Stopped sandboxes do not count. `requested` is the refused sandbox's vCPUs.
+ * - `scope: "sandboxes"`: the organization's sandboxes across all regions, stopped ones included,
  *   deleted and failed ones not. Snapshots do not count. `requested` is 1.
  * - `scope: "org_vcpus"`: the organization's vCPU budget in `region`, shared with its CI runners.
  *   The control plane cannot see CI usage, so `limit` and `inUse` are null.
  *
- * Pause or delete a sandbox (delete one for `sandboxes`: pausing does not free it), or wait
+ * Stop or delete a sandbox (delete one for `sandboxes`: stopping does not free it), or wait
  * `retryAfterMs`; a retry loop will not help.
  */
 export type ConcurrencyLimit =

@@ -25,6 +25,7 @@ import type { ListResponse } from "./pagination.js";
 import type { AgentToken } from "./token.js";
 import type { RequestOptions } from "../types.js";
 import { USER_AGENT } from "./user-agent.js";
+import { sandboxStateFromWire } from "../wire-names.js";
 
 const SandboxFailureResponse = z
   .object({
@@ -109,7 +110,7 @@ export interface SandboxControlPlane {
     options?: SandboxListOptions,
     requestOptions?: RequestOptions,
   ): Promise<ListResponse<SandboxRecord>>;
-  pause(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
+  stop(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
   resume(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
   delete(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord>;
   mintToken(id: string, requestOptions?: RequestOptions): Promise<MintedToken>;
@@ -215,8 +216,8 @@ export class HttpControlPlaneClient implements SandboxControlPlane {
     return toPage(body, listItems(body, "sandboxes").map(toRecord));
   }
 
-  async pause(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord> {
-    const path = `/api/v1/sandboxes/${encodeURIComponent(id)}/pause`;
+  async stop(id: string, requestOptions?: RequestOptions): Promise<SandboxRecord> {
+    const path = `/api/v1/sandboxes/${encodeURIComponent(id)}/stop`;
     return toRecord(await this.request("POST", path, undefined, requestOptions));
   }
 
@@ -408,7 +409,7 @@ function toRecord(raw: Record<string, unknown>): SandboxRecord {
   const data = parsed.data;
   const record: SandboxRecord = {
     id: data.id,
-    state: data.status,
+    state: sandboxStateFromWire(data.status),
     createdAt: parseDate(data.created_at) ?? new Date(NaN),
     labels: data.labels,
   };

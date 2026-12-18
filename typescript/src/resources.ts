@@ -4,8 +4,8 @@ export type SandboxState =
   | "queued"
   | "starting"
   | "running"
-  | "pausing"
-  | "paused"
+  | "stopping"
+  | "stopped"
   | "resuming"
   | "deleting"
   | "deleted"
@@ -40,9 +40,9 @@ export interface SandboxRecord {
   /** The labels the sandbox was created with; empty when it has none. */
   labels: string[];
   vcpu?: number;
-  /** Seconds without activity before the sandbox is paused; absent when it never is. */
+  /** Seconds without activity before the sandbox is stopped; absent when it never is. */
   idleTimeoutSeconds?: number;
-  /** Seconds paused before the sandbox is deleted; absent when it never is. */
+  /** Seconds stopped before the sandbox is deleted; absent when it never is. */
   idleDeleteTimeoutSeconds?: number;
   /** When the sandbox's `ttlSeconds` deletes it; absent when it has no TTL. */
   expiresAt?: Date;
@@ -103,9 +103,9 @@ export interface SandboxCreateOptions {
   env?: Record<string, string>;
   labels?: string[];
   /**
-   * Pause the sandbox after this long with no request to it and no process output. `resume()`
-   * brings it back. 60 to 90000 (25 hours, after which a running sandbox is paused whether or
-   * not it is idle). Default: no idle pause.
+   * Stop the sandbox after this long with no request to it and no process output. `resume()`
+   * brings it back. 60 to 90000 (25 hours, after which a running sandbox is stopped whether or
+   * not it is idle). Default: no idle stop.
    */
   idleTimeoutSeconds?: number;
   /**
@@ -114,7 +114,7 @@ export interface SandboxCreateOptions {
    */
   ttlSeconds?: number;
   /**
-   * Delete the sandbox once it is paused or failed and has been inactive for this long. Off by
+   * Delete the sandbox once it is stopped or failed and has been inactive for this long. Off by
    * default.
    */
   idleDeleteTimeoutSeconds?: number;
@@ -153,7 +153,7 @@ export interface SandboxListOptions {
 
 export type ImageSnapshotState = "creating" | "ready" | "deleting" | "deleted" | "failed";
 
-/** A paused sandbox's boot disk, named so new sandboxes can be created from it. */
+/** A stopped sandbox's boot disk, named so new sandboxes can be created from it. */
 export interface ImageSnapshotRecord {
   /** `snap-…`; pass it as `image` to `create` a sandbox from it. */
   id: string;
@@ -174,7 +174,7 @@ export interface ImageSnapshotRecord {
 }
 
 export interface ImageSnapshotCreateOptions {
-  /** The source sandbox; it must be `paused` and not itself created from a snapshot. */
+  /** The source sandbox; it must be `stopped` and not itself created from a snapshot. */
   sandboxId: string;
   /** How long the snapshot stays usable. The API's default and cap apply. */
   ttlSeconds?: number;

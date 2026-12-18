@@ -33,13 +33,13 @@ export interface BlacksmithOptions {
   fetch?: typeof globalThis.fetch;
   /**
    * Timeout (ms) for every call that does not pass its own `timeoutMs`: per request, and
-   * for `create`, `connect`, `pause` and `resume` the whole call. Default 30s; `0` disables
+   * for `create`, `connect`, `stop` and `resume` the whole call. Default 30s; `0` disables
    * it. Under 10s logs a warning.
    */
   timeoutMs?: number;
 }
 
-/** Below this a client `timeoutMs` cuts off pauses, whose p99 is 14s, and slow creates. */
+/** Below this a client `timeoutMs` cuts off stops, whose p99 is 14s, and slow creates. */
 const MIN_SAFE_TIMEOUT_MS = 10_000;
 
 /**
@@ -95,8 +95,8 @@ export class Blacksmith {
     const { timeoutMs } = options;
     if (timeoutMs !== undefined && timeoutMs > 0 && timeoutMs < MIN_SAFE_TIMEOUT_MS) {
       console.warn(
-        `@useblacksmith/sandbox: timeoutMs ${timeoutMs} is under ${MIN_SAFE_TIMEOUT_MS}ms; ` +
-          "creating, pausing and resuming a sandbox can take longer and will time out",
+        `@useblacksmith/sdk: timeoutMs ${timeoutMs} is under ${MIN_SAFE_TIMEOUT_MS}ms; ` +
+          "creating, stopping and resuming a sandbox can take longer and will time out",
       );
     }
     const cp = new HttpControlPlaneClient({

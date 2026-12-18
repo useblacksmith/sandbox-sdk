@@ -582,8 +582,8 @@ export class SandboxClient {
       );
       const canReplay = !(op.body instanceof ReadableStream);
       // The old host rejects a relocated sandbox before dispatching the request:
-      // 404 from a router with no socket for it, 409 `sandbox_paused` from the
-      // socket the agent keeps serving after a pause, which a resume elsewhere
+      // 404 from a router with no socket for it, 409 `sandbox_stopped` from the
+      // socket the agent keeps serving after a stop, which a resume elsewhere
       // leaves behind. The redial re-resolves the hostname.
       if (isStaleHost(apiError)) {
         if (!reconnected && canReplay) {
@@ -615,7 +615,7 @@ export class SandboxClient {
 }
 
 function isStaleHost(error: ApiError): boolean {
-  if (error.code === "sandbox_paused") return true;
+  if (error.code === "sandbox_stopped") return true;
   return (
     error.status === 404 &&
     error.code === "not_found" &&

@@ -1,19 +1,19 @@
-# @useblacksmith/sandbox
+# @useblacksmith/sdk
 
 TypeScript SDK for Blacksmith sandboxes: create a VM, run commands, move files,
-stream process output, expose ports on public hostnames, pause/resume/delete.
+stream process output, expose ports on public hostnames, stop/resume/delete.
 Node >= 20, ESM.
 
 ## Install
 
 ```sh
-npm install @useblacksmith/sandbox
+npm install @useblacksmith/sdk
 ```
 
 ## Quickstart
 
 ```ts
-import { Blacksmith } from "@useblacksmith/sandbox";
+import { Blacksmith } from "@useblacksmith/sdk";
 
 const bs = new Blacksmith(); // reads BLACKSMITH_API_KEY; or new Blacksmith({ apiKey })
 const sandbox = await bs.sandboxes.create({
@@ -122,15 +122,15 @@ each absent when the sandbox has no value for it.
 Three create options bound how long a sandbox lives. All are off by default, so
 a sandbox created without them runs until you delete it.
 
-- `idleTimeoutSeconds` (60 to 90000): pause the sandbox after this long with
-  no request to it and no process output. Pausing keeps the boot disk and does
+- `idleTimeoutSeconds` (60 to 90000): stop the sandbox after this long with
+  no request to it and no process output. Stopping keeps the boot disk and does
   not delete the sandbox; `resume()` brings it back. The upper bound is the 25
-  hours of continuous running after which a sandbox is paused whether or not it
+  hours of continuous running after which a sandbox is stopped whether or not it
   is idle; `create` rejects a longer timeout with an `invalid_argument` error.
 - `ttlSeconds` (60 to 2592000): delete the sandbox this long after creation,
   whatever its state. Activity and resume do not extend it.
 - `idleDeleteTimeoutSeconds` (3600 to 2592000): delete the sandbox once it is
-  paused or failed and this long has passed since its last activity. It never
+  stopped or failed and this long has passed since its last activity. It never
   deletes a running sandbox, so pair it with `idleTimeoutSeconds`.
 
 ```ts
@@ -168,17 +168,17 @@ the port is listening; the hostname answers 502 until it is. Port 8378 is
 reserved and cannot be exposed (`invalid_argument`), and a sandbox has at most
 32 exposures (`conflict`); `unexposePort` on a port that is not exposed is
 `not_found`. Exposures are recorded on the sandbox's boot disk, so they survive
-pause/resume with the same hostname and disappear with the sandbox.
+stop/resume with the same hostname and disappear with the sandbox.
 
 ## Image snapshots
 
 `create` takes `image`: a catalog image name, a machine image (`bmi/<name>`)
-or a sandbox image snapshot id (`snap-…`). A snapshot is a paused sandbox's boot disk, kept for a bounded
+or a sandbox image snapshot id (`snap-…`). A snapshot is a stopped sandbox's boot disk, kept for a bounded
 time (7 days by default) so new sandboxes can start from it. The source must be
-`paused`, and a sandbox created from a snapshot cannot itself be snapshotted.
+`stopped`, and a sandbox created from a snapshot cannot itself be snapshotted.
 
 ```ts
-await sandbox.pause(); // resolves once the boot disk is kept
+await sandbox.stop(); // resolves once the boot disk is kept
 const snapshot = await bs.snapshots.create({ sandboxId: sandbox.id, ttlSeconds: 86_400 });
 
 const child = await bs.sandboxes.create({
@@ -197,7 +197,7 @@ too. After `expiresAt` the snapshot can no longer be used and is deleted.
 A snapshot depends on its source sandbox. Once the source is deleted and no
 sandbox created from the snapshot is left, the snapshot is deleted before
 `expiresAt`, and a `create` from it fails with `invalid_state`. Keep the source
-sandbox paused for as long as you need the snapshot.
+sandbox stopped for as long as you need the snapshot.
 
 ## Machine images
 
@@ -278,7 +278,7 @@ been created by a user, and machine images must be enabled for the org.
 
 A sandbox has two HTTP surfaces and `Blacksmith` talks to both for you:
 
-- **Blacksmith API**: creates, lists, pauses, resumes and deletes sandboxes and
+- **Blacksmith API**: creates, lists, stops, resumes and deletes sandboxes and
   mints short-lived agent tokens. Authenticated with your **org API key**.
 - **Agent**: the sandbox's own API at
   `https://<sandbox_id>.<sandbox-domain>/v1`. Runs commands and processes,
@@ -286,7 +286,7 @@ A sandbox has two HTTP surfaces and `Blacksmith` talks to both for you:
   token** minted by the Blacksmith API. The org API key is never sent to the
   agent.
 
-A `Sandbox` handle sends lifecycle calls (`pause`, `resume`, `delete`) to the
+A `Sandbox` handle sends lifecycle calls (`stop`, `resume`, `delete`) to the
 API and everything else straight to the agent.
 
 ## Token lifecycle
@@ -327,13 +327,13 @@ Every error the SDK throws extends `BlacksmithError`.
 | `TimeoutError` | A `timeoutMs` ran out: the call's, the client's, or a stream's `idleTimeoutMs`. Carries `timeoutMs`. Its `name` is `"TimeoutError"`, the name runtimes give their own timeouts. |
 | `ImageBuildError` | An image's build script, or the build of the image from it, failed. See [Machine images](#machine-images). |
 | `SandboxError` | A sandbox call failed in a way no class above names. Thrown as itself when the API or the sandbox sends a response this SDK version cannot read. |
-| `SandboxNotRunningError` | A `SandboxError`: the Blacksmith API says the sandbox is not `running` (`state` tells you what it is, e.g. `paused`). |
+| `SandboxNotRunningError` | A `SandboxError`: the Blacksmith API says the sandbox is not `running` (`state` tells you what it is, e.g. `stopped`). |
 
 What to do with the two that carry no answer from a server:
 
 - **`TransportError`**: the request may or may not have reached the server. Retry the same
   call, with the same `processId` or `idempotencyKey` where the call takes one.
-- **`TimeoutError`**: you stopped waiting. A `pause`, `resume`, `create` or image build carries
+- **`TimeoutError`**: you stopped waiting. A `stop`, `resume`, `create` or image build carries
   on, and a request that timed out may have reached the server. Retry the same way if you want
   to wait longer; `images.run` returns the same run only when passed an `idempotencyKey`.
 
@@ -352,9 +352,9 @@ its `status`.
 | `invalid_argument` | 400, 413, 422 | The request is malformed or too large; `details` names the fields. |
 | `unknown_image` | 422 | The image is not in the catalog. |
 | `idempotency_key_reused` | 422 | The same `Idempotency-Key` was sent with a different body. |
-| `invalid_state` | 409 | The sandbox is in the wrong state for pause, resume or connect; `sandboxState` says which. |
+| `invalid_state` | 409 | The sandbox is in the wrong state for stop, resume or connect; `sandboxState` says which. |
 | `conflict` | 409 | A process with that id exists with a different spec, or has already exited. |
-| `sandbox_paused`, `sandbox_failed` | 409 | The sandbox is paused or failed, so its agent refuses the call. |
+| `sandbox_stopped`, `sandbox_failed` | 409 | The sandbox is stopped or failed, so its agent refuses the call. |
 | `sandbox_deleted` | 410 | The sandbox was deleted. |
 | `image_not_available_in_region` | 409 | The image has no copy in the requested region yet. |
 | `payment_required` | 402 | The organization has an unpaid balance. |
@@ -372,15 +372,15 @@ A create or resume refused with a 429 `concurrency_limit` left nothing behind.
 `concurrencyLimit(err)` parses its `details` into `scope`, `limit`, `inUse`
 and `requested`, and returns `undefined` for any other error:
 
-| `scope`         | Counts                                                                     | Per region | Paused sandboxes count | `limit` / `inUse` | `requested`              |
+| `scope`         | Counts                                                                     | Per region | Stopped sandboxes count | `limit` / `inUse` | `requested`              |
 | --------------- | -------------------------------------------------------------------------- | ---------- | ---------------------- | ----------------- | ------------------------ |
 | `sandbox_vcpus` | vCPUs of the organization's sandboxes that hold a VM                       | no         | no                     | numbers           | the sandbox's vCPUs      |
 | `sandboxes`     | the organization's sandboxes that are not deleted or failed; not snapshots | no         | yes                    | numbers           | 1                        |
 | `org_vcpus`     | the organization's vCPU budget, shared with its CI runners                 | yes        | no                     | `null`            | the sandbox's vCPUs      |
 
 `org_vcpus` also carries `region`, the region whose budget is used up. For
-`sandbox_vcpus`, pause or delete a sandbox; for `sandboxes`,
-delete one (pausing does not free it); for `org_vcpus`, wait for CI jobs or
+`sandbox_vcpus`, stop or delete a sandbox; for `sandboxes`,
+delete one (stopping does not free it); for `org_vcpus`, wait for CI jobs or
 sandboxes to finish.
 
 Snapshots are limited separately: an organization holds at most 25 snapshots
@@ -449,20 +449,20 @@ const result = await run().catch((err) => {
 request that got no response (a `TransportError`, or a `TimeoutError` on one request) it asks the API for the sandbox's state; if the sandbox is not `running` you get
 `SandboxNotRunningError`, otherwise the call is retried once (and
 `streamOutput` resumes from the last delivered byte offsets; `exec` keeps its
-process id). `connect` on a `paused` sandbox returns without
-waiting for the agent; call `resume()` before using it. `pause()` resolves once
-the sandbox is `paused` and `resume()` once it is `running` and answers; each
+process id). `connect` on a `stopped` sandbox returns without
+waiting for the agent; call `resume()` before using it. `stop()` resolves once
+the sandbox is `stopped` and `resume()` once it is `running` and answers; each
 takes `{ timeoutMs, signal }`, where `timeoutMs` bounds the whole wait (the
-client's `timeoutMs` by default, 30s without one) and `signal` stops the wait without undoing the pause or resume already
+client's `timeoutMs` by default, 30s without one) and `signal` stops the wait without undoing the stop or resume already
 requested. The last state read
 starts at `timeoutMs`, so a call settles up to one request after it and returns
 the target state if that read reports it. `create`/`connect` on a
 `deleting`, `deleted` or `failed` sandbox throws `SandboxNotRunningError` right
 away instead of waiting for an agent that will never answer.
 
-`requestPause()` and `requestResume()` ask for the same change without the
+`requestStop()` and `requestResume()` ask for the same change without the
 wait: each resolves once the API accepts it, usually with the record still
-`pausing` or `resuming`. Use them when something else will watch the state.
+`stopping` or `resuming`. Use them when something else will watch the state.
 
 ## Retrying a create
 
@@ -508,7 +508,7 @@ Every call takes `{ signal, timeoutMs }` as its last argument. `timeoutMs`
 `timeoutMs` given to `new Blacksmith({ timeoutMs })`, or 30s without one (a
 client `timeoutMs` under 10s logs a warning). A `list`
 applies it, and the `signal`, to each page it requests. For `create`, `connect`,
-`pause` and `resume` it bounds the whole call, the wait for the sandbox
+`stop` and `resume` it bounds the whole call, the wait for the sandbox
 included. A sandbox that `create` made but could not reach in time is deleted,
 unless the create passed an `idempotencyKey`; the call waits up to 5s more for
 that delete before it rejects. When the create request itself

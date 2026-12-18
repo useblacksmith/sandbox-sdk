@@ -8,7 +8,7 @@
 
 Client libraries for [Blacksmith](https://blacksmith.sh) sandboxes: fast-booting
 microVMs you drive over HTTP. Run commands, start long-lived processes and
-stream their output, move files, expose ports, pause or resume, and start new
+stream their output, move files, expose ports, stop or resume, and start new
 sandboxes from a snapshot.
 
 Each language has its own top-level directory, with a README that covers
@@ -21,10 +21,10 @@ installation and the full API.
 ## Contributing
 
 File issues and feature requests for any SDK in the
-[issue tracker](https://github.com/useblacksmith/sandbox-sdk/issues).
+[issue tracker](https://github.com/useblacksmith/sdk/issues).
 
 This repository is mirrored from Blacksmith's internal monorepo. Changes arrive
-as `copybara/sandbox-sdk` pull requests that are reviewed and merged here, and
+as `copybara/sdk` pull requests that are reviewed and merged here, and
 each one replaces every file, so a pull request opened here is ported to the
 monorepo rather than merged.
 

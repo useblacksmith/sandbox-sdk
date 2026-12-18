@@ -38,15 +38,15 @@ import type {
 /** A failure that warrants asking the control plane what the sandbox is doing. */
 type RecheckCause = TransportError | TimeoutError | ApiError;
 
-/** One wait inside an agent call for a pause → resume cycle the control plane reported. */
-export interface PauseResumeWait {
+/** One wait inside an agent call for a stop → resume cycle the control plane reported. */
+export interface StopResumeWait {
   id: string;
-  /** The state the recheck found: `pausing`, `paused`, `resuming` or `starting`. */
+  /** The state the recheck found: `stopping`, `stopped`, `resuming` or `starting`. */
   from: string;
   /** The state the wait ended on. */
   state: string;
   /**
-   * `running`: the call replays; `not_running`: the cycle settled in `paused` or a terminal
+   * `running`: the call replays; `not_running`: the cycle settled in `stopped` or a terminal
    * state; `timeout`: it outlived the 30s the wait is given; `aborted`: the caller's signal fired;
    * `failed`: a control-plane poll failed, so how the cycle went is unknown.
    */
@@ -59,26 +59,26 @@ export interface SandboxAttachOptions {
   fetch?: typeof globalThis.fetch;
   /**
    * Per-request timeout (ms) for this sandbox's requests to the sandbox itself, and the
-   * default bound on a whole `create`, `connect`, `pause` or `resume`. Default 30s.
+   * default bound on a whole `create`, `connect`, `stop` or `resume`. Default 30s.
    */
   timeoutMs?: number;
-  /** Called once per pause → resume wait with how it ended, so the caller can chart the cycle SLO. */
-  onPauseResumeWait?: (wait: PauseResumeWait) => void;
+  /** Called once per stop → resume wait with how it ended, so the caller can chart the cycle SLO. */
+  onStopResumeWait?: (wait: StopResumeWait) => void;
 }
 
 /**
- * How long an agent call that finds the sandbox mid pause → resume cycle (`pausing`,
+ * How long an agent call that finds the sandbox mid stop → resume cycle (`stopping`,
  * `resuming`, `starting`) waits for `running` and a healthy agent before failing with
- * `TimeoutError`. A cycle that settles in `paused` fails at once: only `resume()`
- * brings it back. The cycle SLO: production pauses settle in p99 14s and resumes report
+ * `TimeoutError`. A cycle that settles in `stopped` fails at once: only `resume()`
+ * brings it back. The cycle SLO: production stops settle in p99 14s and resumes report
  * running in p99 6.4s (2026-10).
  */
-const PAUSE_RESUME_TIMEOUT_MS = 30_000;
+const STOP_RESUME_TIMEOUT_MS = 30_000;
 const DEFAULT_LIFECYCLE_TIMEOUT_MS = 30_000;
 // A failed create waits for its delete, so the caller hears back at most this long after its deadline.
 const CLEANUP_TIMEOUT_MS = 5_000;
 const TIMER_EARLY_MS = 5;
-/** A pause or resume settles in seconds, so a longer poll gap would dominate what the caller waits. */
+/** A stop or resume settles in seconds, so a longer poll gap would dominate what the caller waits. */
 const SETTLE_POLL_MAX_MS = 1_000;
 /**
  * How many times a call is replayed after a retired socket answered for a sandbox the
@@ -109,7 +109,7 @@ export class Sandbox implements PublicSandbox {
   readonly #cp: SandboxControlPlane;
   #record: SandboxRecord;
   readonly #lifecycleTimeoutMs: number;
-  readonly #onPauseResumeWait: ((wait: PauseResumeWait) => void) | undefined;
+  readonly #onStopResumeWait: ((wait: StopResumeWait) => void) | undefined;
 
   private constructor(
     cp: SandboxControlPlane,
@@ -122,7 +122,7 @@ export class Sandbox implements PublicSandbox {
     this.#record = record;
     this.#client = client;
     this.#lifecycleTimeoutMs = options.timeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS;
-    this.#onPauseResumeWait = options.onPauseResumeWait;
+    this.#onStopResumeWait = options.onStopResumeWait;
   }
 
   static async create(
@@ -258,8 +258,8 @@ export class Sandbox implements PublicSandbox {
       tokenProvider: sharedTokenProvider(tokens, record.id, attached),
     });
     const sandbox = new Sandbox(cp, withoutToken(record), client, options);
-    // A pausing or paused VM is unreachable until `resume()`, so there is no agent to wait for.
-    if (!isPaused(record.state)) {
+    // A stopping or stopped VM is unreachable until `resume()`, so there is no agent to wait for.
+    if (!isStopped(record.state)) {
       await sandbox.#waitReachable(wait);
     }
     return sandbox;
@@ -278,16 +278,16 @@ export class Sandbox implements PublicSandbox {
     return this.#record;
   }
 
-  async pause(options: RequestOptions = {}): Promise<SandboxRecord> {
+  async stop(options: RequestOptions = {}): Promise<SandboxRecord> {
     const { signal, timeoutMs = this.#lifecycleTimeoutMs } = options;
     const cutoff = cutoffAfter(timeoutMs);
     try {
-      await this.requestPause({ signal, timeoutMs });
+      await this.requestStop({ signal, timeoutMs });
     } catch (error) {
       if (!cutAt(cutoff, error)) throw error;
-      throw this.#unsettled("paused", timeoutMs, error);
+      throw this.#unsettled("stopped", timeoutMs, error);
     }
-    await this.#settle("paused", ["pausing"], cutoff, timeoutMs, signal);
+    await this.#settle("stopped", ["stopping"], cutoff, timeoutMs, signal);
     return this.#record;
   }
 
@@ -350,8 +350,8 @@ export class Sandbox implements PublicSandbox {
     );
   }
 
-  async requestPause(options?: RequestOptions): Promise<SandboxRecord> {
-    this.#record = await this.#cp.pause(this.id, options);
+  async requestStop(options?: RequestOptions): Promise<SandboxRecord> {
+    this.#record = await this.#cp.stop(this.id, options);
     return this.#record;
   }
 
@@ -598,45 +598,45 @@ export class Sandbox implements PublicSandbox {
   async #recheck(cause: RecheckCause, signal?: AbortSignal, timeoutMs?: number): Promise<void> {
     if (signal) await this.#readRecord(signal, timeoutMs);
     else await this.refresh({ timeoutMs });
-    if (isInPauseResumeCycle(this.#record.state)) {
-      return this.#waitThroughPauseResume(cause, signal);
+    if (isInStopResumeCycle(this.#record.state)) {
+      return this.#waitThroughStopResume(cause, signal);
     }
     if (this.#record.state !== "running") throw new SandboxNotRunningError(this.#record, { cause });
     if (cause instanceof ApiError && cause.source === "agent") this.#client.redial();
   }
 
   /**
-   * Polls the record while a pause → resume cycle runs, then waits for the agent on the host
-   * the resume landed on; the replay follows. A cycle that lands back in `pausing` before the
+   * Polls the record while a stop → resume cycle runs, then waits for the agent on the host
+   * the resume landed on; the replay follows. A cycle that lands back in `stopping` before the
    * agent answers is polled again. A final poll can start at the deadline and use up to 250ms
-   * more; all reads and health checks share that cutoff. A record in `paused` or a terminal
+   * more; all reads and health checks share that cutoff. A record in `stopped` or a terminal
    * state, the caller's `signal` or a failed poll ends it sooner. Every exit reports to
-   * `onPauseResumeWait`.
+   * `onStopResumeWait`.
    */
-  async #waitThroughPauseResume(cause: RecheckCause, signal?: AbortSignal): Promise<void> {
+  async #waitThroughStopResume(cause: RecheckCause, signal?: AbortSignal): Promise<void> {
     const from = this.#record.state;
     const started = Date.now();
-    const deadline = started + PAUSE_RESUME_TIMEOUT_MS;
+    const deadline = started + STOP_RESUME_TIMEOUT_MS;
     const cutoff = deadline + READY_POLL_BASE_MS;
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), Math.max(0, cutoff - Date.now()));
     const waitSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
-    const ended = (outcome: PauseResumeWait["outcome"]) =>
-      this.#onPauseResumeWait?.({
+    const ended = (outcome: StopResumeWait["outcome"]) =>
+      this.#onStopResumeWait?.({
         id: this.id,
         from,
         state: this.#record.state,
         outcome,
         waitedMs: Date.now() - started,
       });
-    const fail = (outcome: PauseResumeWait["outcome"], error: unknown): never => {
+    const fail = (outcome: StopResumeWait["outcome"], error: unknown): never => {
       ended(outcome);
       throw error;
     };
     const timedOut = () =>
       new TimeoutError(
-        `sandbox ${this.id} is ${this.#record.state}, not running: did not return to running within ${PAUSE_RESUME_TIMEOUT_MS}ms`,
-        PAUSE_RESUME_TIMEOUT_MS,
+        `sandbox ${this.id} is ${this.#record.state}, not running: did not return to running within ${STOP_RESUME_TIMEOUT_MS}ms`,
+        STOP_RESUME_TIMEOUT_MS,
         { cause },
       );
     const poll = async (): Promise<void> => {
@@ -656,9 +656,9 @@ export class Sandbox implements PublicSandbox {
           if (isTerminal(this.#record.state)) {
             return fail("not_running", new SandboxNotRunningError(this.#record, { cause }));
           }
-          // A settled pause has no resume in flight (a resume moves the record to `resuming`),
+          // A settled stop has no resume in flight (a resume moves the record to `resuming`),
           // so waiting would only run out the clock.
-          if (!isInPauseResumeCycle(this.#record.state) || this.#record.state === "paused") {
+          if (!isInStopResumeCycle(this.#record.state) || this.#record.state === "stopped") {
             return fail("not_running", new SandboxNotRunningError(this.#record, { cause }));
           }
           const left = deadline - Date.now();
@@ -683,17 +683,17 @@ export class Sandbox implements PublicSandbox {
             waitSignal,
           );
           waitSignal.throwIfAborted();
-          if (Date.now() >= cutoff) throw new SandboxError("pause-resume wait expired");
+          if (Date.now() >= cutoff) throw new SandboxError("stop-resume wait expired");
         } catch (error) {
           if (signal?.aborted) return fail("aborted", signal.reason);
           if (timeout.signal.aborted || Date.now() >= cutoff) {
             if (this.#record.state !== "running") return fail("timeout", timedOut());
-            return fail("timeout", this.#unreachable(PAUSE_RESUME_TIMEOUT_MS, error));
+            return fail("timeout", this.#unreachable(STOP_RESUME_TIMEOUT_MS, error));
           }
           // `running` with no healthy agent inside the budget is a transport failure, not a state one.
           return fail(isNoResponse(error) ? "timeout" : "not_running", error);
         }
-        // `waitUntilReady` returns quietly for a record that was paused again mid-wait.
+        // `waitUntilReady` returns quietly for a record that was stopped again mid-wait.
         if (this.#record.state === "running") break;
       }
       ended("running");
@@ -742,8 +742,8 @@ export class Sandbox implements PublicSandbox {
       }
       if (isTerminal(this.#record.state))
         throw new SandboxNotRunningError(this.#record, { cause: lastError });
-      // Paused mid-attach: like a record that was paused to begin with, there is no agent to wait for.
-      if (isPaused(this.#record.state)) return;
+      // Stopped mid-attach: like a record that was stopped to begin with, there is no agent to wait for.
+      if (isStopped(this.#record.state)) return;
       const delay = Math.min(READY_POLL_MAX_MS, READY_POLL_BASE_MS * 2 ** attempt);
       if (Date.now() + delay > cutoff) throw unreachable(lastError);
       await sleep(delay, signal);
@@ -822,13 +822,13 @@ function isAbort(error: unknown, signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true || (signal !== undefined && error === signal.reason);
 }
 
-function isPaused(state: string): boolean {
-  return state === "paused" || state === "pausing";
+function isStopped(state: string): boolean {
+  return state === "stopped" || state === "stopping";
 }
 
 /** A state the control plane passes through between `running` and `running` again. */
-function isInPauseResumeCycle(state: string): boolean {
-  return isPaused(state) || state === "resuming" || state === "starting";
+function isInStopResumeCycle(state: string): boolean {
+  return isStopped(state) || state === "resuming" || state === "starting";
 }
 
 function isTerminal(state: string): boolean {
