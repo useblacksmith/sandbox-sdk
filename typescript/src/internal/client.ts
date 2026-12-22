@@ -156,6 +156,10 @@ export class SandboxClient {
       rest.timeoutMs ?? execTimeoutMs(timeoutSeconds, this.timeoutMs),
       rest.signal,
     );
+    if (deadline.signal.aborted) {
+      deadline.clear();
+      throw deadline.signal.reason;
+    }
     // A `timeoutMs` passed to the call replaces the client's on each request too, and bounds
     // a token request this call starts.
     const request: RequestOptions = { ...rest, signal: deadline.signal };
@@ -849,6 +853,10 @@ class RequestTimeout implements IdleWatch {
     this.timeoutMs = timeoutMs;
     this.signal = this.controller.signal;
     this.upstream = upstream;
+    if (upstream?.aborted) {
+      this.controller.abort(upstream.reason);
+      return;
+    }
     upstream?.addEventListener("abort", this.onUpstreamAbort, { once: true });
     if (timeoutMs > 0) {
       this.timer = setTimeout(() => {
